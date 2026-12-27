@@ -49,23 +49,15 @@ const methods = {
 $('bar-tools').innerHTML = `
 <p id="notice" role="status"></p>
 <details id="account"><summary>Account, bars & sharing</summary>
-  <p>San Francisco · Tahoe · Sun Valley · DC</p>
+  <p>Sign in to view and edit the shared bars in San Francisco, Tahoe, Sun Valley, and DC.</p>
   <form id="auth">
     <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
     <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
     <button value="signin">Sign in</button><button value="signup">Create account</button>
   </form>
   <div id="cloud" hidden>
-    <p>My sharing ID<br><code id="account-id"></code></p>
     <form id="choose"><select id="bars" aria-label="Bar"></select><button type="button" id="sync">Sync now</button></form>
-    <form id="create"><select name="bar" aria-label="New bar location" required></select><button>Create bar</button></form>
     <button id="import-local">Copy this device’s inventory, favorites and ratings to bar</button>
-    <form id="share">
-      <input name="member" placeholder="Member’s sharing ID" aria-label="Member’s sharing ID" required>
-      <select name="role" aria-label="Permission"><option value="viewer">Viewer</option><option value="editor">Editor</option></select>
-      <button>Save access</button>
-    </form>
-    <div id="members"></div>
     <button id="signout">Sign out</button>
   </div>
 </details>
@@ -128,7 +120,6 @@ const active = () => cloud?.bars.find(bar => bar.id === cloud.active);
 const data = () => session ? cloud.data[cloud.active] ?? empty() : guest;
 const editable = () => !session || ['owner', 'editor'].includes(active()?.role);
 const canFavorite = () => !session || Boolean(active());
-const isOwner = () => active()?.role === 'owner';
 function saveCloud() { save('tahoe-cloud-' + session.user.id, cloud); }
 
 function make(tag, value, className) {
@@ -310,33 +301,11 @@ function renderCards(one) {
 function render() {
   $('auth').hidden = Boolean(session);
   $('cloud').hidden = !session;
-  $('account-id').textContent = session?.user.id ?? '';
-  $('bars').replaceChildren(...(cloud?.bars ?? []).map(bar => new Option(bar.name + ' · ' + bar.role, bar.id)));
+  $('bars').replaceChildren(...(cloud?.bars ?? []).map(bar => new Option(bar.name, bar.id)));
   if (cloud) $('bars').value = cloud.active;
-  const create = $('create');
-  const location = create.elements.namedItem('bar');
-  const ownedLocations = new Set((cloud?.bars ?? []).filter(bar => bar.role === 'owner').map(bar => bar.name));
-  const available = barLocations.filter(name => !ownedLocations.has(name));
-  const selectedLocation = location.value;
-  location.replaceChildren(new Option('Choose a bar location', ''),
-    ...available.map(name => new Option(name, name)));
-  if (available.includes(selectedLocation)) location.value = selectedLocation;
-  create.hidden = !available.length;
-  $('share').hidden = !isOwner();
   $('import-local').disabled = !active() || !editable();
   for (const id of ['ingredient', 'recipe', 'substitution', 'restore']) {
     for (const field of $(id).elements) field.disabled = !editable();
-  }
-  $('members').replaceChildren();
-  if (isOwner()) {
-    for (const member of active().members ?? []) {
-      const row = make('p', member.user_id + ' · ' + member.role + ' ');
-      row.append(button('Remove access', () => run(async () => {
-        await rest('tahoe_members?bar_id=eq.' + cloud.active + '&user_id=eq.' + member.user_id, { method: 'DELETE' });
-        await sync();
-      })));
-      $('members').append(row);
-    }
   }
   for (const [id, index] of [['spirit', 1], ['flavor', 2]]) {
     const selected = $(id).value;
@@ -445,12 +414,12 @@ async function sync() {
     const user = session.user.id;
     const bars = await allRows('tahoe_bars?select=id,name,owner_id&order=id');
     bars.sort((a, b) => barLocations.indexOf(a.name) - barLocations.indexOf(b.name));
-    const memberships = await allRows('tahoe_members?select=bar_id,role,user_id&order=bar_id,user_id');
+    const memberships = bars.some(bar => bar.owner_id !== null)
+      ? await allRows('tahoe_members?select=bar_id,role,user_id&order=bar_id,user_id') : [];
     cloud.bars = bars.map(bar => ({
       ...bar,
-      role: bar.owner_id === user ? 'owner' : memberships.find(member =>
-        member.bar_id === bar.id && member.user_id === user)?.role,
-      members: memberships.filter(member => member.bar_id === bar.id)
+      role: bar.owner_id === null ? 'editor' : bar.owner_id === user ? 'owner' : memberships.find(member =>
+        member.bar_id === bar.id && member.user_id === user)?.role
     }));
     if (!active()) cloud.active = bars[0]?.id ?? '';
     for (const id of Object.keys(cloud.data)) {
@@ -486,7 +455,7 @@ async function sync() {
     saveCloud();
     const pending = Object.values(cloud.pending).some(item => Object.keys(item).length);
     notice(blocked ? 'Some edits remain on this device because access changed.'
-      : pending ? 'Changes queued for sync.' : selected ? 'Synced. Offline edits save on this device.' : 'Create a bar to start syncing.');
+      : pending ? 'Changes queued for sync.' : selected ? 'Synced. Offline edits save on this device.' : 'No bars loaded. Tap Sync now to retry.');
     if (before !== JSON.stringify([cloud.bars, cloud.active, data()])) render();
   } catch (error) {
     notice('Sync paused. Local edits are retained. ' + error.message);
@@ -551,48 +520,9 @@ $('bars').onchange = () => {
   void sync();
 };
 $('sync').onclick = sync;
-$('create').onsubmit = event => {
-  event.preventDefault();
-  if (busy) { notice('Wait for the current sync to finish.'); return; }
-  const form = event.target;
-  const name = values(form).get('bar').trim();
-  if (!barLocations.includes(name)) { notice('Choose a bar location.'); return; }
-  run(async () => {
-    const id = crypto.randomUUID();
-    const first = cloud.bars.length === 0;
-    await rest('tahoe_bars', { method: 'POST', body: { id, name } });
-    cloud.bars.push({ id, name, role: 'owner' });
-    cloud.active = id;
-    cloud.data[id] = empty();
-    form.reset();
-    const seed = first ? guest : starter;
-    const changes = kinds.flatMap(kind => entries(seed[kind]).map(([item, value]) => ({ kind, item, value })));
-    if (changes.length) mutate(changes);
-    else { saveCloud(); render(); await sync(); }
-  });
-};
 $('import-local').onclick = () => {
   if (!confirm('Copy this device’s inventory, favorites and ratings into the selected bar?')) return;
   mutate(kinds.flatMap(kind => entries(guest[kind]).map(([item, value]) => ({ kind, item, value }))));
-};
-$('share').onsubmit = event => {
-  event.preventDefault();
-  const form = event.target;
-  const fields = values(form);
-  const member = fields.get('member').trim().toLowerCase();
-  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(member) || member === session.user.id) {
-    notice('Enter the sharing ID shown in the other person’s account.'); return;
-  }
-  const bar = active();
-  const role = fields.get('role');
-  run(async () => {
-    const query = 'tahoe_members?bar_id=eq.' + bar.id + '&user_id=eq.' + member;
-    const matches = await rest(query);
-    if (matches.length) await rest(query, { method: 'PATCH', body: { role } });
-    else await rest('tahoe_members', { method: 'POST', body: { bar_id: bar.id, user_id: member, role } });
-    form.reset();
-    await sync();
-  });
 };
 $('ingredient').onsubmit = event => {
   event.preventDefault();
@@ -712,7 +642,7 @@ const videoStatus = message => { $('video-status').textContent = message; };
 const currentVideoContext = () => session ? active() && session.user.id + ':' + active().id : 'guest';
 function renderVideoInventory() {
   const context = currentVideoContext();
-  $('load-suggestions').hidden = !active();
+  $('load-suggestions').hidden = !active()?.owner_id;
   for (const control of scanButtons) control.disabled = !context || Boolean(mediaScan);
   $('submit-bottles').textContent = editable() ? 'Add bottles to this bar' : 'Send for approval';
   if (videoContext === context) return;
@@ -721,7 +651,7 @@ function renderVideoInventory() {
   $('video-bottles').value = '';
   $('video-review').hidden = true;
   $('video-suggestions').replaceChildren();
-  videoStatus(context ? '' : 'Create or select a bar to scan your bottles.');
+  videoStatus(context ? '' : 'Select a bar to scan your bottles.');
 }
 
 function videoEvent(video, name) {
