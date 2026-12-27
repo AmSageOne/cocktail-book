@@ -38,3 +38,10 @@ header { padding:14px 16px; padding-top:calc(14px + env(safe-area-inset-top)) }
 #account-toggle.signed-in #signed-in-mark { display:inline-block }
 .account-email { overflow-wrap:anywhere }
 #surprise-back { margin-top:8px }
+
+#shopping-items { padding:0; list-style:none }
+#shopping-items li { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid #ddd7c8 }
+#shopping-items label { flex:1 1 100%; min-height:32px }
+#shopping-items input[type="text"] { flex:1 1 145px; min-width:0 }
+#find-shopping label { align-self:center }
+#shopping-count { font-weight:600 }
