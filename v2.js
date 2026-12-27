@@ -70,6 +70,21 @@ $('bar-tools').innerHTML = `
   <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
   <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
   <input id="inventory-search" type="search" placeholder="Find an ingredient" aria-label="Find an ingredient">
+  <details id="video-inventory" hidden>
+    <summary>Update inventory from video</summary>
+    <p>Choose a short video with clear, well-lit labels. The app reads labels on this device. Only confirmed bottle names are shared.</p>
+    <input id="bar-video" type="file" accept="video/*" aria-label="Bar shelf video">
+    <button type="button" id="scan-video">Scan bottle labels</button>
+    <p id="video-status" role="status"></p>
+    <form id="video-review" hidden>
+      <label>Review bottle names, one per line
+        <textarea id="video-bottles" rows="5" maxlength="4840"></textarea>
+      </label>
+      <button id="submit-bottles">Submit bottles</button>
+    </form>
+    <button type="button" id="load-suggestions">Refresh pending suggestions</button>
+    <div id="video-suggestions"></div>
+  </details>
   <div id="inventory"></div>
 </details>
 <details id="recipe-panel"><summary>Custom cocktails</summary>
@@ -251,6 +266,7 @@ function render() {
     row.append(button('Remove', () => mutate([{ kind: 'substitution', item, value: false }]), !editable()));
     $('substitutions').append(row);
   }
+  renderVideoInventory();
   renderInventory();
   renderCards();
 }
@@ -589,6 +605,235 @@ $('random').onclick = () => {
 window.addEventListener('online', sync);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void sync(); });
 setInterval(() => { if (!document.hidden) void sync(); }, 15000);
+
+let videoContext;
+let videoScan;
+const videoStatus = message => { $('video-status').textContent = message; };
+const currentVideoContext = () => active() && session.user.id + ':' + active().id;
+function renderVideoInventory() {
+  const context = currentVideoContext();
+  $('video-inventory').hidden = !context;
+  $('submit-bottles').textContent = editable() ? 'Add bottles to this bar' : 'Send for approval';
+  if (videoContext === context) return;
+  videoContext = context;
+  $('bar-video').value = '';
+  $('video-bottles').value = '';
+  $('video-review').hidden = true;
+  $('video-suggestions').replaceChildren();
+  videoStatus('');
+}
+
+function videoEvent(video, name) {
+  return new Promise((resolve, reject) => {
+    const control = new AbortController();
+    const finish = error => {
+      clearTimeout(timer);
+      control.abort();
+      error ? reject(error) : resolve();
+    };
+    const timer = setTimeout(() => finish(new Error('This video took too long to load.')), 10000);
+    video.addEventListener(name, () => finish(), { signal: control.signal });
+    video.addEventListener('error', () => finish(new Error('This browser could not read the video. Try an H.264 MP4.')),
+      { signal: control.signal });
+  });
+}
+
+let ocrScript;
+function loadBottleOcr() {
+  if (ocrScript) return ocrScript;
+  ocrScript = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+    const timeout = setTimeout(() => script.onerror(), 15000);
+    script.onload = () => { clearTimeout(timeout); resolve(window.Tesseract); };
+    script.onerror = () => {
+      clearTimeout(timeout);
+      script.remove();
+      reject(new Error('The label reader could not load. Check your connection.'));
+    };
+    document.head.append(script);
+  }).catch(error => { ocrScript = undefined; throw error; });
+  return ocrScript;
+}
+
+const bottleText = value => ' ' + value.normalize('NFKD').toLowerCase()
+  .replace(/\p{M}/gu, '').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+function matchBottleLabels(samples, labels) {
+  const aliases = new Map([
+    ['lillet', 'Lillet Blanc'], ['aperol', 'Aperol'], ['campari', 'Campari'],
+    ['cointreau', 'Cointreau'], ['suze', 'Suze'], ['bulleit bourbon', 'bourbon'],
+    ['makers mark', 'bourbon'], ['tanqueray', 'gin'], ['bombay sapphire', 'gin'],
+    ['grey goose', 'vodka'], ['johnnie walker', 'Scotch'], ['angostura aromatic', 'Angostura bitters']
+  ]);
+  for (const [name, label] of labels) aliases.set(name, label);
+  return [...new Map([...aliases]
+    .filter(([name]) => name.length >= 3 && samples.some(sample => sample.includes(bottleText(name))))
+    .map(([, label]) => [key(label), label])).values()].sort((a, b) => a.localeCompare(b));
+}
+
+$('scan-video').onclick = async () => {
+  const context = currentVideoContext();
+  const file = $('bar-video').files[0];
+  if (!context || videoScan) return;
+  if (!file) { videoStatus('Choose a video first.'); return; }
+  if (file.size > 100 * 1024 * 1024) { videoStatus('Choose a video under 100 MB.'); return; }
+  const selectedBar = active().id;
+  const labels = new Map(Object.entries(starter.inventory));
+  for (const [, recipe] of catalog()) {
+    for (const line of recipe[3].split(';')) {
+      const label = ingredientName(line).trim();
+      if (label) labels.set(key(label), label);
+    }
+  }
+  for (const [id, label] of entries(data().inventory)) labels.set(id, label);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  const source = URL.createObjectURL(file);
+  let worker;
+  let expired = false;
+  let timer;
+  videoScan = true;
+  $('scan-video').disabled = true;
+  $('video-review').hidden = true;
+  videoStatus('Loading video and label reader…');
+  const stillHere = () => !expired && currentVideoContext() === context && active()?.id === selectedBar;
+  try {
+    await Promise.race([new Promise((_, reject) => {
+      timer = setTimeout(() => { expired = true; reject(new Error('The scan timed out. Try a shorter video.')); }, 90000);
+    }), (async () => {
+      const ready = videoEvent(video, 'loadeddata');
+      video.src = source;
+      await ready;
+      if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 60)
+        throw new Error('Choose a playable video up to 60 seconds long.');
+      const ocr = await loadBottleOcr();
+      if (!stillHere()) return;
+      worker = await ocr.createWorker('eng');
+      if (!stillHere()) { await worker.terminate(); return; }
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, 1500 / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
+      const samples = [];
+      for (let index = 0; index < frames && stillHere(); index++) {
+        videoStatus('Reading frame ' + (index + 1) + ' of ' + frames + '…');
+        const seeked = videoEvent(video, 'seeked');
+        video.currentTime = video.duration * (index + 0.5) / frames;
+        await seeked;
+        if (!stillHere()) return;
+        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+        const result = await worker.recognize(canvas);
+        samples.push(bottleText(result.data.text));
+      }
+      if (!stillHere()) return;
+      const matches = matchBottleLabels(samples, labels).filter(label => !own(data().inventory, key(label)));
+      $('video-bottles').value = matches.slice(0, 40).join('\n');
+      $('video-review').hidden = false;
+      videoStatus(matches.length ? 'Check the proposed additions and edit the list before submitting.'
+        : 'No new labels matched. You can enter missed bottles below.');
+    })()]);
+  } catch (error) {
+    if (currentVideoContext() === context) {
+      videoStatus(error.message);
+      $('video-bottles').value = '';
+      $('video-review').hidden = false;
+    }
+  } finally {
+    clearTimeout(timer);
+    if (worker) void worker.terminate().catch(() => {});
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(source);
+    if (currentVideoContext() === context) $('bar-video').value = '';
+    videoScan = false;
+    $('scan-video').disabled = false;
+  }
+};
+
+$('video-review').onsubmit = async event => {
+  event.preventDefault();
+  const context = currentVideoContext();
+  const selectedBar = active()?.id;
+  const items = [...new Map($('video-bottles').value.split(/\r?\n/).map(label => label.trim().normalize('NFC'))
+    .filter(Boolean).map(label => [key(label), label])).values()].filter(label => !own(data().inventory, key(label)));
+  if (!context || !items.length || items.length > 40 || items.some(label => label.length > 120)) {
+    videoStatus('Enter 1–40 new bottle names, up to 120 characters each.'); return;
+  }
+  $('submit-bottles').disabled = true;
+  try {
+    if (editable()) {
+      mutate(items.map(value => ({ kind: 'inventory', item: key(value), value })));
+    } else {
+      await rest('tahoe_inventory_suggestions', { method: 'POST', body: { bar_id: selectedBar, items } });
+    }
+    if (currentVideoContext() !== context) return;
+    $('video-review').hidden = true;
+    $('video-bottles').value = '';
+    videoStatus(editable() ? 'Bottles added to this bar.' : 'Suggestion sent to the bar’s editors.');
+  } catch (error) {
+    if (currentVideoContext() === context) videoStatus(error.message);
+  } finally {
+    $('submit-bottles').disabled = false;
+  }
+};
+
+$('load-suggestions').onclick = async () => {
+  const context = currentVideoContext();
+  const bar = active()?.id;
+  if (!context) return;
+  const list = $('video-suggestions');
+  list.textContent = 'Loading suggestions…';
+  try {
+    const rows = await allRows('tahoe_inventory_suggestions?bar_id=eq.' + bar + '&select=id,items&order=id');
+    if (currentVideoContext() !== context) return;
+    list.textContent = rows.length ? '' : 'No pending suggestions.';
+    for (const row of rows) {
+      const group = make('fieldset');
+      group.append(make('legend', 'Suggested bottles'));
+      const choices = row.items.map(value => {
+        const label = make('label');
+        const input = make('input');
+        input.type = 'checkbox';
+        input.disabled = !editable();
+        input.checked = !own(data().inventory, key(value));
+        label.append(input, document.createTextNode(' ' + value));
+        group.append(label, make('br'));
+        return { input, value };
+      });
+      if (editable()) {
+        const resolve = async approve => {
+          if (currentVideoContext() !== context || !editable()) return;
+          const accepted = approve ? [...new Map(choices.filter(({ input }) => input.checked)
+            .map(({ value }) => [key(value), { item: key(value), value }])).values()] : [];
+          if (approve && !accepted.length) { videoStatus('Select a bottle or dismiss the suggestion.'); return; }
+          group.disabled = true;
+          try {
+            await rest('rpc/tahoe_resolve_inventory_suggestion', {
+              method: 'POST', body: { target: bar, suggestion: row.id, accepted }
+            });
+            await sync();
+            if (currentVideoContext() === context) {
+              group.remove();
+              videoStatus(approve ? 'Selected bottles added.' : 'Suggestion dismissed.');
+            }
+          } catch (error) {
+            if (currentVideoContext() === context) videoStatus(error.message);
+          } finally {
+            group.disabled = false;
+          }
+        };
+        group.append(button('Approve selected', () => resolve(true)), button('Dismiss', () => resolve(false)));
+      }
+      list.append(group);
+    }
+  } catch (error) {
+    if (currentVideoContext() === context) list.textContent = error.message;
+  }
+};
+
 render();
 if (session) void sync();
 const redirect = new URLSearchParams(location.hash.slice(1));
