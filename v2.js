@@ -640,6 +640,56 @@ let videoContext = null;
 let mediaScan;
 const scanVintage = new Map();
 const scanVintageEvidence = new Map();
+const scanLabelPreviews = new Map();
+const labelReferences = new Map([
+  ['campari', {
+    current: 'https://www.campari.com/en-us/our-products/campari/',
+    image: 'https://www.campari.com/wp-content/uploads/sites/2/2026/03/campari_red_bottle1-scaled-1.webp',
+    earlier: 'https://www.camparigroup.com/sites/default/files/downloads/20160509_present_q1_2016_vfinal.pdf#page=37',
+    history: 'https://www.mark-up.it/gruppo-campari-celebra-la-nuova-etichetta-campari/'
+  }]
+]);
+function referenceLink(text, url) {
+  const link = make('a', text);
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+function renderLabelComparison(id, label, check) {
+  const reference = labelReferences.get(id);
+  if (!reference) return null;
+  const details = make('details');
+  details.append(make('summary', 'Compare ' + label + ' packaging'));
+  const photos = make('div', undefined, 'controls');
+  for (const [caption, source] of [
+    ['Your scan', scanLabelPreviews.get(id)], ['Current U.S. reference', reference.image]
+  ]) {
+    if (!source) continue;
+    const figure = make('figure');
+    figure.style.margin = '0';
+    const image = make('img');
+    image.src = source;
+    image.alt = caption + ' of ' + label;
+    image.loading = 'lazy';
+    image.referrerPolicy = 'no-referrer';
+    image.style.maxWidth = '100%';
+    image.style.maxHeight = '220px';
+    image.style.objectFit = 'contain';
+    figure.append(image, make('figcaption', caption));
+    photos.append(figure);
+  }
+  const links = make('p');
+  links.append(referenceLink('Current product page', reference.current), document.createTextNode(' · '),
+    referenceLink('Earlier packaging', reference.earlier), document.createTextNode(' · '),
+    referenceLink('Label history', reference.history));
+  details.append(photos, links, make('p', 'Compare the same bottle size and market. If it only looks different, leave Vintage unchecked.'),
+    button('Mark as earlier packaging', () => {
+      scanVintage.set(id, true);
+      check.checked = true;
+    }));
+  return details;
+}
 function scanBottleNames() {
   return [...new Map($('video-bottles').value.split(/\r?\n/).map(label => label.trim().normalize('NFC'))
     .filter(Boolean).map(label => [key(label), label])).values()];
@@ -659,7 +709,9 @@ function renderScanVintage() {
     check.onchange = () => scanVintage.set(id, check.checked);
     field.append(check, document.createTextNode(' Mark ' + label + ' vintage'));
     row.append(field);
-    if (evidence) row.append(make('small', ' · Label reads ' + evidence));
+    if (evidence) row.append(make('small', ' · ' + evidence));
+    const comparison = renderLabelComparison(id, label, check);
+    if (comparison) row.append(comparison);
     list.append(row);
   }
 }
@@ -669,6 +721,7 @@ function clearScanReview() {
   $('video-review').hidden = true;
   scanVintage.clear();
   scanVintageEvidence.clear();
+  scanLabelPreviews.clear();
   $('scan-vintage').replaceChildren();
 }
 const scanButtons = [...$('inventory-scan-actions').querySelectorAll('button')];
@@ -745,6 +798,13 @@ function vintageLabelEvidence(sample, year = new Date().getFullYear()) {
   return '';
 }
 
+function olderPackagingEvidence(id, sample) {
+  if (id === 'campari' && /\bfratelli campari successori\b/.test(bottleText(sample))) {
+    return 'Earlier Campari label wording, documented as replaced in the 2016 redesign.';
+  }
+  return '';
+}
+
 function drawScanFrame(canvas, source, width, height) {
   const scale = Math.min(1, 1800 / Math.max(width, height));
   canvas.width = Math.max(1, Math.round(width * scale));
@@ -780,6 +840,7 @@ async function scanInventory(files, isVideo) {
   const videoUrl = video ? URL.createObjectURL(files[0]) : null;
   const canvas = document.createElement('canvas');
   const samples = [];
+  const previews = new Map();
   let worker;
   let timer;
   let unreadable = 0;
@@ -804,7 +865,15 @@ async function scanInventory(files, isVideo) {
       worker = reader;
       const read = async () => {
         const result = await worker.recognize(canvas);
-        samples.push(result.data.text);
+        if (!stillHere()) return;
+        const sample = result.data.text;
+        samples.push(sample);
+        for (const label of matchBottleLabels([bottleText(sample)], labels)) {
+          const id = key(label);
+          if (labelReferences.has(id) && (!previews.has(id) || olderPackagingEvidence(id, sample))) {
+            previews.set(id, canvas.toDataURL('image/jpeg', 0.82));
+          }
+        }
       };
       if (video) {
         const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
@@ -840,19 +909,22 @@ async function scanInventory(files, isVideo) {
       if (!stillHere()) return;
       const evidence = new Map();
       for (const sample of samples) {
-        const cue = vintageLabelEvidence(sample);
-        if (!cue) continue;
         const names = matchBottleLabels([bottleText(sample)], labels);
-        if (names.length === 1) evidence.set(key(names[0]), cue);
+        if (names.length !== 1) continue;
+        const id = key(names[0]);
+        const date = vintageLabelEvidence(sample);
+        const earlier = olderPackagingEvidence(id, sample);
+        if (earlier || date) evidence.set(id, earlier || 'Label reads ' + date + '.');
       }
       const matches = matchBottleLabels(samples.map(bottleText), labels)
-        .filter(label => evidence.has(key(label)) || !own(data().inventory, key(label)));
+        .filter(label => evidence.has(key(label)) || labelReferences.has(key(label)) || !own(data().inventory, key(label)));
       const combined = [...new Map([...matches, ...scanBottleNames()].map(label => [key(label), label])).values()];
       const next = combined.join('\n');
       const full = combined.length > 40 || next.length > 4840;
       if (!full) {
         $('video-bottles').value = next;
         for (const [id, cue] of evidence) scanVintageEvidence.set(id, cue);
+        for (const [id, preview] of previews) scanLabelPreviews.set(id, preview);
         renderScanVintage();
       }
       $('video-review').hidden = false;
