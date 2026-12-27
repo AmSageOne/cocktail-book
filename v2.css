@@ -11,3 +11,24 @@ form textarea { font:inherit; padding:12px; border:1px solid #c8c5b9; border-rad
 #inventory label button { padding:5px 9px }
 
 [hidden] { display:none !important }
+
+header { padding:14px 16px; padding-top:calc(14px + env(safe-area-inset-top)) }
+.app-header { max-width:850px; margin:auto; display:flex; align-items:center; justify-content:space-between; gap:12px }
+.app-header h1 { font-size:clamp(23px, 6vw, 34px); margin:0 }
+#account-toggle { display:inline-flex; align-items:center; gap:8px; flex:none; padding:8px 12px; background:transparent; color:white }
+.account-icon { position:relative; width:16px; height:18px; flex:none }
+.account-icon::before, .account-icon::after { content:''; position:absolute; border:1.5px solid currentColor }
+.account-icon::before { width:6px; height:6px; border-radius:50%; top:1px; left:4px }
+.account-icon::after { width:14px; height:6px; border-radius:8px 8px 3px 3px; bottom:0; left:0 }
+#account-area details:not([open]) { display:none }
+#account-area details[open] { padding:4px 12px 12px; margin-bottom:12px; background:white; border:1px solid #ddd7c8; border-radius:12px }
+#account-area summary { font-weight:600 }
+#app-nav { display:flex; gap:8px; margin-bottom:14px }
+#app-nav button { flex:1 }
+#choose { align-items:center; margin-top:0 }
+#choose select { flex:1 1 110px }
+#cocktail-filters, #extra-filters { margin-bottom:8px }
+#cocktail-modes button { padding-inline:6px }
+.results-header { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.results-header p { margin:0; font-size:14px }
+.results-header button { padding:8px 12px }
