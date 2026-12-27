@@ -1,15 +1,15 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const kinds = ['inventory', 'recipe', 'substitution', 'favorite'];
+const kinds = ['inventory', 'recipe', 'substitution', 'favorite', 'rating'];
 function load(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
   catch { return fallback; }
 }
 function save(key, value) { localStorage.setItem(key, JSON.stringify(value)); }
 function empty() { return Object.fromEntries(kinds.map(kind => [kind, {}])); }
-function entries(value) { return Object.entries(value).filter(([, item]) => item !== false); }
+function entries(value) { return Object.entries(value ?? {}).filter(([, item]) => item !== false); }
 function key(value) { return value.trim().normalize('NFC').toLowerCase(); }
-function own(object, prop) { return Object.hasOwn(object, prop) ? object[prop] : undefined; }
+function own(object, prop) { return object && Object.hasOwn(object, prop) ? object[prop] : undefined; }
 
 const starter = empty();
 for (const item of defaults) starter.inventory[key(item)] = item;
@@ -56,7 +56,7 @@ $('bar-tools').innerHTML = `
     <p>My sharing ID<br><code id="account-id"></code></p>
     <form id="choose"><select id="bars" aria-label="Bar"></select><button type="button" id="sync">Sync now</button></form>
     <form id="create"><input name="bar" maxlength="80" placeholder="New bar name" aria-label="New bar name" required><button>Create bar</button></form>
-    <button id="import-local">Copy this device’s inventory and favorites to bar</button>
+    <button id="import-local">Copy this device’s inventory, favorites and ratings to bar</button>
     <form id="share">
       <input name="member" placeholder="Member’s sharing ID" aria-label="Member’s sharing ID" required>
       <select name="role" aria-label="Permission"><option value="viewer">Viewer</option><option value="editor">Editor</option></select>
@@ -108,7 +108,7 @@ $('bar-tools').innerHTML = `
   <div id="substitutions"></div>
 </details>
 <details><summary>Backup & restore</summary>
-  <p>Download a JSON backup of the selected bar and your favorites. Restoring merges entries into the selected bar.</p>
+  <p>Download a JSON backup of the selected bar, your favorites and your ratings. Restoring merges entries into the selected bar.</p>
   <button id="export">Download backup</button>
   <form id="restore"><input type="file" name="backup" accept=".json,application/json" aria-label="Backup file" required><button>Restore backup</button></form>
 </details>`;
@@ -194,6 +194,36 @@ function filtered() {
     && (mode !== 'ready' || ingredients(recipe).every(line => availability(line).ready))
     && (mode !== 'fav' || own(data().favorite, id) === true));
 }
+function ratingControl(id, title) {
+  const group = make('div');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', 'Your rating for ' + title);
+  const status = make('span');
+  status.setAttribute('aria-live', 'polite');
+  const stars = [];
+  let rating = own(data().rating, id);
+  function display() {
+    for (const [index, star] of stars.entries()) {
+      const score = index + 1;
+      star.textContent = score <= rating ? '★' : '☆';
+      star.setAttribute('aria-pressed', String(rating === score));
+    }
+    status.textContent = rating ? ' ' + rating + ' / 5' : ' Unrated';
+  }
+  for (let score = 1; score <= 5; score++) {
+    const star = button('☆', () => {
+      rating = rating === score ? false : score;
+      mutate([{ kind: 'rating', item: id, value: rating }], false);
+      display();
+    }, !canFavorite());
+    star.setAttribute('aria-label', score + (score === 1 ? ' star' : ' stars') + ' out of 5');
+    stars.push(star);
+    group.append(star);
+  }
+  group.append(status);
+  display();
+  return group;
+}
 function renderCards(one) {
   const list = one ? [one] : filtered();
   $('count').textContent = list.length + ' of ' + catalog().length + ' cocktails'
@@ -222,7 +252,7 @@ function renderCards(one) {
       make('p', methods[recipe[4]] ?? recipe[4]), make('p', 'Garnish: ' + recipe[5]));
     card.append(star, make('h2', recipe[0]), make('div', recipe[1] + ' · ' + recipe[2], 'tag'),
       make('p', missing.length ? 'Missing: ' + missing.join(', ') : '✓ Ingredients available',
-        missing.length ? 'missing' : 'ready'), details);
+        missing.length ? 'missing' : 'ready'), ratingControl(id, recipe[0]), details);
     if (id.startsWith('custom:') && editable()) {
       card.append(button('Edit', () => editRecipe(id, recipe)), button('Remove', () => {
         if (confirm('Remove ' + recipe[0] + '?')) mutate([{ kind: 'recipe', item: id, value: false }]);
@@ -274,12 +304,14 @@ function validRecipe(recipe) {
   return Array.isArray(recipe) && recipe.length === 6
     && recipe.every((value, index) => typeof value === 'string' && value.length <= (index === 3 ? 2000 : 120));
 }
+const isPersonal = kind => kind === 'favorite' || kind === 'rating';
+const validRating = value => Number.isInteger(value) && value >= 1 && value <= 5;
 function mutate(changes, redraw = true) {
-  if (!changes.every(change => change.kind === 'favorite' ? canFavorite() : editable())) return;
+  if (!changes.every(change => isPersonal(change.kind) ? canFavorite() : editable())) return;
   if (!changes.length) return;
   const target = session ? cloud.data[cloud.active] ??= empty() : guest;
   for (const change of changes) {
-    Object.defineProperty(target[change.kind], change.item, {
+    Object.defineProperty(target[change.kind] ??= {}, change.item, {
       value: change.value, writable: true, enumerable: true, configurable: true
     });
     if (session) {
@@ -373,7 +405,7 @@ async function sync() {
     for (const [id, queued] of Object.entries(cloud.pending)) {
       const bar = cloud.bars.find(bar => bar.id === id);
       const changes = Object.values(queued).filter(change =>
-        bar && (change.kind === 'favorite' || ['owner', 'editor'].includes(bar.role)));
+        bar && (isPersonal(change.kind) || ['owner', 'editor'].includes(bar.role)));
       if (changes.length !== Object.keys(queued).length) blocked = true;
       for (let start = 0; start < changes.length; start += 100) {
         const batch = changes.slice(start, start + 100);
@@ -484,7 +516,7 @@ $('create').onsubmit = event => {
   });
 };
 $('import-local').onclick = () => {
-  if (!confirm('Copy this device’s inventory and favorites into the selected bar?')) return;
+  if (!confirm('Copy this device’s inventory, favorites and ratings into the selected bar?')) return;
   mutate(kinds.flatMap(kind => entries(guest[kind]).map(([item, value]) => ({ kind, item, value }))));
 };
 $('share').onsubmit = event => {
@@ -578,6 +610,7 @@ $('restore').onsubmit = event => {
     const changes = kinds.flatMap(kind => Object.entries(backup.data[kind] ?? {}).map(([item, value]) => {
       const valid = value === false || (
         kind === 'favorite' ? value === true :
+        kind === 'rating' ? validRating(value) :
         kind === 'recipe' ? item.startsWith('custom:') && validRecipe(value) :
         typeof value === 'string' && value.length > 0 && value.length <= 120);
       if (!item || item.length > 300 || !valid) throw new Error('This backup contains an invalid entry.');
