@@ -1,0 +1,605 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const kinds = ['inventory', 'recipe', 'substitution', 'favorite'];
+function load(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  catch { return fallback; }
+}
+function save(key, value) { localStorage.setItem(key, JSON.stringify(value)); }
+function empty() { return Object.fromEntries(kinds.map(kind => [kind, {}])); }
+function entries(value) { return Object.entries(value).filter(([, item]) => item !== false); }
+function key(value) { return value.trim().normalize('NFC').toLowerCase(); }
+function own(object, prop) { return Object.hasOwn(object, prop) ? object[prop] : undefined; }
+
+const starter = empty();
+for (const item of defaults) starter.inventory[key(item)] = item;
+const legacy = empty();
+for (const item of load('barOwned', defaults)) legacy.inventory[key(item)] = item;
+for (const item of load('barFav', [])) legacy.favorite[item] = true;
+let guest = load('tahoe-guest-v2', legacy);
+let session = load('tahoe-session-v2', null);
+let cloud = session ? load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' }) : null;
+let mode = 'all';
+let busy = false;
+let authBusy = false;
+let recipeEdit = '';
+let refresh;
+let localError = false;
+const origin = new URL('./', location.href).href;
+
+const lillet = [
+  ['Classic White Negroni with Lillet', 'Gin', 'Bitter', '1.5 oz gin;0.75 oz Suze;0.75 oz Lillet Blanc', 'Stir', 'Lemon peel'],
+  ['Vesper', 'Gin', 'Dry', '1.5 oz gin;0.5 oz vodka;0.25 oz Lillet Blanc', 'Shake up', 'Lemon twist'],
+  ['Lillet & Tonic', 'Aperitif', 'Refreshing', '2 oz Lillet Blanc;3 oz tonic water', 'Build', 'Lemon wheel'],
+  ['Lillet Martini', 'Gin', 'Dry', '2 oz gin;0.75 oz Lillet Blanc;1 dash orange bitters', 'Stir up', 'Lemon twist']
+];
+const methods = {
+  'Stir': 'Stir with ice and strain over fresh ice into a rocks glass.',
+  'Stir up': 'Stir with ice and strain into a chilled coupe or martini glass.',
+  'Shake': 'Shake with ice and strain over fresh ice into a rocks glass.',
+  'Shake up': 'Shake with ice and strain into a chilled coupe.',
+  'Build': 'Build over ice and stir gently. Add sparkling ingredients last.',
+  'Fizz': 'Shake the still ingredients with ice, strain into a glass and top with the sparkling ingredient.',
+  'Float': 'Shake everything except wine with ice, strain over fresh ice and float the wine.',
+  'Hot': 'Combine in a heatproof glass. Float lightly whipped cream if the recipe calls for it.'
+};
+
+$('bar-tools').innerHTML = `
+<p id="notice" role="status"></p>
+<details id="account"><summary>Account, bars & sharing</summary>
+  <form id="auth">
+    <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
+    <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
+    <button value="signin">Sign in</button><button value="signup">Create account</button>
+  </form>
+  <div id="cloud" hidden>
+    <p>My sharing ID<br><code id="account-id"></code></p>
+    <form id="choose"><select id="bars" aria-label="Bar"></select><button type="button" id="sync">Sync now</button></form>
+    <form id="create"><input name="bar" maxlength="80" placeholder="New bar name" aria-label="New bar name" required><button>Create bar</button></form>
+    <button id="import-local">Copy this device’s inventory and favorites to bar</button>
+    <form id="share">
+      <input name="member" placeholder="Member’s sharing ID" aria-label="Member’s sharing ID" required>
+      <select name="role" aria-label="Permission"><option value="viewer">Viewer</option><option value="editor">Editor</option></select>
+      <button>Save access</button>
+    </form>
+    <div id="members"></div>
+    <button id="signout">Sign out</button>
+  </div>
+</details>
+<details><summary>Bar inventory</summary>
+  <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
+  <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
+  <input id="inventory-search" type="search" placeholder="Find an ingredient" aria-label="Find an ingredient">
+  <div id="inventory"></div>
+</details>
+<details id="recipe-panel"><summary>Custom cocktails</summary>
+  <form id="recipe">
+    <input name="title" maxlength="120" placeholder="Cocktail name" aria-label="Cocktail name" required>
+    <input name="spirit" maxlength="60" placeholder="Base spirit" aria-label="Base spirit" required>
+    <input name="flavor" maxlength="60" placeholder="Flavor" aria-label="Flavor" required>
+    <textarea name="ingredients" maxlength="2000" placeholder="One ingredient per line, e.g. 1 oz Lillet Blanc" aria-label="Ingredients" required></textarea>
+    <select name="method" id="method" aria-label="Method"></select>
+    <input name="garnish" maxlength="120" placeholder="Garnish (optional)" aria-label="Garnish">
+    <button id="save-recipe">Add cocktail</button><button id="cancel-recipe" type="button" hidden>Cancel</button>
+  </form>
+</details>
+<details><summary>Ingredient substitutions</summary>
+  <p>Add a replacement for a missing ingredient. Recipes show the replacement when you have it in the selected bar.</p>
+  <form id="substitution">
+    <input name="from" maxlength="120" placeholder="Missing ingredient" aria-label="Missing ingredient" required>
+    <input name="to" maxlength="120" placeholder="Use instead" aria-label="Replacement" required>
+    <button>Save substitution</button>
+  </form>
+  <div id="substitutions"></div>
+</details>
+<details><summary>Backup & restore</summary>
+  <p>Download a JSON backup of the selected bar and your favorites. Restoring merges entries into the selected bar.</p>
+  <button id="export">Download backup</button>
+  <form id="restore"><input type="file" name="backup" accept=".json,application/json" aria-label="Backup file" required><button>Restore backup</button></form>
+</details>`;
+for (const method of Object.keys(methods)) $('method').add(new Option(method, method));
+const notice = message => { $('notice').textContent = message; };
+const active = () => cloud?.bars.find(bar => bar.id === cloud.active);
+const data = () => session ? cloud.data[cloud.active] ?? empty() : guest;
+const editable = () => !session || ['owner', 'editor'].includes(active()?.role);
+const canFavorite = () => !session || Boolean(active());
+const isOwner = () => active()?.role === 'owner';
+function saveCloud() { save('tahoe-cloud-' + session.user.id, cloud); }
+
+function make(tag, value, className) {
+  const node = document.createElement(tag);
+  if (value !== undefined) node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+function button(label, action, disabled = false) {
+  const node = make('button', label);
+  node.type = 'button';
+  node.disabled = disabled;
+  node.onclick = action;
+  return node;
+}
+function ingredientName(line) {
+  return line.replace(/^[\d.]+(?:\/\d+)?\s+(?:oz|ml|tsp|tbsp|dashes|dash|leaves|drops?)\s+/i, '')
+    .replace(/^\d+\s+/, '').trim();
+}
+function catalog() {
+  return [...recipes, ...lillet].map(recipe => [recipe[0], recipe])
+    .concat(entries(data().recipe).filter(([, recipe]) => validRecipe(recipe)));
+}
+function ingredients(recipe) { return recipe[3].split(';').map(line => line.trim()).filter(Boolean); }
+function availability(line) {
+  const name = ingredientName(line);
+  const inventory = data().inventory;
+  if (own(inventory, key(name))) return { name, ready: true };
+  const replacement = own(data().substitution, key(name));
+  const stocked = typeof replacement === 'string' && own(inventory, key(replacement));
+  return { name, ready: Boolean(stocked), replacement: stocked || '' };
+}
+function renderInventory() {
+  const items = new Map();
+  for (const [, recipe] of catalog()) {
+    for (const line of ingredients(recipe)) {
+      const name = ingredientName(line);
+      items.set(key(name), name);
+    }
+  }
+  for (const [id, label] of entries(data().inventory)) {
+    if (typeof label === 'string') items.set(id, label);
+  }
+  const filter = key($('inventory-search').value);
+  $('inventory').replaceChildren();
+  for (const [id, label] of [...items].sort((a, b) => a[1].localeCompare(b[1]))) {
+    if (!id.includes(filter)) continue;
+    const row = make('label');
+    const check = make('input');
+    check.type = 'checkbox';
+    check.checked = Boolean(own(data().inventory, id));
+    check.disabled = !editable();
+    check.onchange = () => mutate([{ kind: 'inventory', item: id, value: check.checked ? label : false }]);
+    row.append(check, make('span', label));
+    if (check.checked && editable()) row.append(button('Rename', event => {
+      event.preventDefault();
+      const next = prompt('Ingredient name', label)?.trim();
+      if (next && next.length <= 120) {
+        const changes = [{ kind: 'inventory', item: key(next), value: next }];
+        if (key(next) !== id) changes.unshift({ kind: 'inventory', item: id, value: false });
+        mutate(changes);
+      }
+    }));
+    $('inventory').append(row);
+  }
+}
+function filtered() {
+  const query = key($('q').value);
+  return catalog().filter(([id, recipe]) =>
+    key(recipe.join(' ')).includes(query)
+    && (!$('spirit').value || recipe[1] === $('spirit').value)
+    && (!$('flavor').value || recipe[2] === $('flavor').value)
+    && (mode !== 'ready' || ingredients(recipe).every(line => availability(line).ready))
+    && (mode !== 'fav' || own(data().favorite, id) === true));
+}
+function renderCards(one) {
+  const list = one ? [one] : filtered();
+  $('count').textContent = list.length + ' of ' + catalog().length + ' cocktails'
+    + (one ? ' · Surprise selection' : '');
+  $('cards').replaceChildren();
+  for (const [id, recipe] of list) {
+    const card = make('article');
+    const favorite = own(data().favorite, id) === true;
+    const star = button(favorite ? '♥' : '♡', () => {
+      mutate([{ kind: 'favorite', item: id, value: !favorite }], false);
+      renderCards(one);
+    }, !canFavorite());
+    star.className = 'star';
+    star.setAttribute('aria-label', 'Toggle favorite for ' + recipe[0]);
+    star.setAttribute('aria-pressed', String(favorite));
+    const lines = ingredients(recipe);
+    const missing = lines.map(availability).filter(item => !item.ready).map(item => item.name);
+    const details = make('details');
+    details.open = Boolean(one);
+    const list = make('ul');
+    for (const line of lines) {
+      const replacement = availability(line).replacement;
+      list.append(make('li', replacement ? line + ' · use ' + replacement : line));
+    }
+    details.append(make('summary', 'Recipe & method'), list,
+      make('p', methods[recipe[4]] ?? recipe[4]), make('p', 'Garnish: ' + recipe[5]));
+    card.append(star, make('h2', recipe[0]), make('div', recipe[1] + ' · ' + recipe[2], 'tag'),
+      make('p', missing.length ? 'Missing: ' + missing.join(', ') : '✓ Ingredients available',
+        missing.length ? 'missing' : 'ready'), details);
+    if (id.startsWith('custom:') && editable()) {
+      card.append(button('Edit', () => editRecipe(id, recipe)), button('Remove', () => {
+        if (confirm('Remove ' + recipe[0] + '?')) mutate([{ kind: 'recipe', item: id, value: false }]);
+      }));
+    }
+    $('cards').append(card);
+  }
+}
+function render() {
+  $('auth').hidden = Boolean(session);
+  $('cloud').hidden = !session;
+  $('account-id').textContent = session?.user.id ?? '';
+  $('bars').replaceChildren(...(cloud?.bars ?? []).map(bar => new Option(bar.name + ' · ' + bar.role, bar.id)));
+  if (cloud) $('bars').value = cloud.active;
+  $('share').hidden = !isOwner();
+  $('import-local').disabled = !active() || !editable();
+  for (const id of ['ingredient', 'recipe', 'substitution', 'restore']) {
+    for (const field of $(id).elements) field.disabled = !editable();
+  }
+  $('members').replaceChildren();
+  if (isOwner()) {
+    for (const member of active().members ?? []) {
+      const row = make('p', member.user_id + ' · ' + member.role + ' ');
+      row.append(button('Remove access', () => run(async () => {
+        await rest('tahoe_members?bar_id=eq.' + cloud.active + '&user_id=eq.' + member.user_id, { method: 'DELETE' });
+        await sync();
+      })));
+      $('members').append(row);
+    }
+  }
+  for (const [id, index] of [['spirit', 1], ['flavor', 2]]) {
+    const selected = $(id).value;
+    const values = [...new Set(catalog().map(([, recipe]) => recipe[index]))].sort();
+    $(id).replaceChildren(new Option(id === 'spirit' ? 'All spirits' : 'All flavors', ''),
+      ...values.map(value => new Option(value, value)));
+    $(id).value = values.includes(selected) ? selected : '';
+  }
+  $('substitutions').replaceChildren();
+  for (const [item, value] of entries(data().substitution)) {
+    const row = make('p', item + ' → ' + value + ' ');
+    row.append(button('Remove', () => mutate([{ kind: 'substitution', item, value: false }]), !editable()));
+    $('substitutions').append(row);
+  }
+  renderInventory();
+  renderCards();
+}
+function validRecipe(recipe) {
+  return Array.isArray(recipe) && recipe.length === 6
+    && recipe.every((value, index) => typeof value === 'string' && value.length <= (index === 3 ? 2000 : 120));
+}
+function mutate(changes, redraw = true) {
+  if (!changes.every(change => change.kind === 'favorite' ? canFavorite() : editable())) return;
+  if (!changes.length) return;
+  const target = session ? cloud.data[cloud.active] ??= empty() : guest;
+  for (const change of changes) {
+    Object.defineProperty(target[change.kind], change.item, {
+      value: change.value, writable: true, enumerable: true, configurable: true
+    });
+    if (session) {
+      const pending = cloud.pending[cloud.active] ??= {};
+      pending[change.kind + ':' + change.item] = change;
+    }
+  }
+  try {
+    if (session) saveCloud();
+    else save('tahoe-guest-v2', guest);
+    localError = false;
+  } catch {
+    localError = true;
+    notice('Device storage is full or unavailable. Download a backup before closing the app.');
+  }
+  if (redraw) render();
+  if (session) {
+    if (!localError) notice('Changes queued for sync.');
+    void sync();
+  }
+}
+
+async function api(path, { method = 'GET', body, token, headers = {} } = {}) {
+  const response = await fetch(endpoint + path, {
+    method,
+    headers: {
+      apikey: publishableKey,
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...headers
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(12000)
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(payload?.message ?? payload?.msg ?? payload?.error_description ?? 'Request failed.');
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+async function token() {
+  if (!session) throw new Error('Sign in again to sync.');
+  if (session.expires_at * 1000 > Date.now() + 60000) return session.access_token;
+  const previous = session;
+  const refreshToken = () => api('/auth/v1/token?grant_type=refresh_token', {
+    method: 'POST', body: { refresh_token: previous.refresh_token }
+  }).then(updated => {
+    if (session !== previous) throw new Error('Account changed.');
+    session = updated;
+    save('tahoe-session-v2', session);
+    return session.access_token;
+  }).finally(() => { refresh = undefined; });
+  refresh ??= refreshToken();
+  return refresh;
+}
+async function rest(path, options = {}) {
+  return api('/rest/v1/' + path, { ...options, token: await token() });
+}
+async function allRows(path) {
+  const rows = [];
+  for (let offset = 0; ; offset += 200) {
+    const page = await rest(path + (path.includes('?') ? '&' : '?') + 'limit=200&offset=' + offset);
+    rows.push(...page);
+    if (page.length < 200) return rows;
+  }
+}
+async function sync() {
+  if (!session || busy) return;
+  if (!navigator.onLine) { notice('Offline. Changes sync when you reconnect.'); return; }
+  busy = true;
+  $('signout').disabled = true;
+  try {
+    const before = JSON.stringify([cloud.bars, cloud.active, data()]);
+    const user = session.user.id;
+    const bars = await allRows('tahoe_bars?select=id,name,owner_id&order=id');
+    const memberships = await allRows('tahoe_members?select=bar_id,role,user_id&order=bar_id,user_id');
+    cloud.bars = bars.map(bar => ({
+      ...bar,
+      role: bar.owner_id === user ? 'owner' : memberships.find(member =>
+        member.bar_id === bar.id && member.user_id === user)?.role,
+      members: memberships.filter(member => member.bar_id === bar.id)
+    }));
+    if (!active()) cloud.active = bars[0]?.id ?? '';
+    for (const id of Object.keys(cloud.data)) {
+      if (!bars.some(bar => bar.id === id) && !Object.keys(cloud.pending[id] ?? {}).length) delete cloud.data[id];
+    }
+    const selected = cloud.active;
+    let blocked = false;
+    for (const [id, queued] of Object.entries(cloud.pending)) {
+      const bar = cloud.bars.find(bar => bar.id === id);
+      const changes = Object.values(queued).filter(change =>
+        bar && (change.kind === 'favorite' || ['owner', 'editor'].includes(bar.role)));
+      if (changes.length !== Object.keys(queued).length) blocked = true;
+      for (let start = 0; start < changes.length; start += 100) {
+        const batch = changes.slice(start, start + 100);
+        await rest('rpc/tahoe_put', { method: 'POST', body: { target: id, changes: batch } });
+        for (const change of batch) {
+          const id = change.kind + ':' + change.item;
+          if (queued[id] === change) delete queued[id];
+        }
+        saveCloud();
+      }
+    }
+    if (selected) {
+      const rows = await allRows('tahoe_entries?bar_id=eq.' + selected + '&select=kind,item,value&order=kind,item');
+      const snapshot = empty();
+      for (const { kind, item, value } of [...rows, ...Object.values(cloud.pending[selected] ?? {})]) {
+        if (kinds.includes(kind)) Object.defineProperty(snapshot[kind], item, {
+          value, writable: true, enumerable: true, configurable: true
+        });
+      }
+      cloud.data[selected] = snapshot;
+    }
+    saveCloud();
+    const pending = Object.values(cloud.pending).some(item => Object.keys(item).length);
+    notice(blocked ? 'Some edits remain on this device because access changed.'
+      : pending ? 'Changes queued for sync.' : selected ? 'Synced. Offline edits save on this device.' : 'Create a bar to start syncing.');
+    if (before !== JSON.stringify([cloud.bars, cloud.active, data()])) render();
+  } catch (error) {
+    notice('Sync paused. Local edits are retained. ' + error.message);
+    render();
+  } finally {
+    busy = false;
+    $('signout').disabled = false;
+  }
+}
+function run(action) {
+  return Promise.resolve().then(action).catch(error => notice(error.message));
+}
+function values(form) { return new FormData(form); }
+async function enter(account) {
+  session = account;
+  cloud = load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' });
+  save('tahoe-session-v2', session);
+  render();
+  await sync();
+}
+function leave() {
+  session = null;
+  cloud = null;
+  localStorage.removeItem('tahoe-session-v2');
+  cancelRecipe();
+  render();
+}
+$('auth').onsubmit = event => {
+  event.preventDefault();
+  if (authBusy) return;
+  const form = event.target;
+  const fields = values(form);
+  const signup = event.submitter?.value === 'signup';
+  authBusy = true;
+  run(async () => {
+    try {
+      const account = await api(signup ? '/auth/v1/signup?redirect_to=' + encodeURIComponent(origin)
+        : '/auth/v1/token?grant_type=password', {
+        method: 'POST', body: { email: fields.get('email').trim(), password: fields.get('password') }
+      });
+      form.reset();
+      if (account?.access_token) await enter(account);
+      else notice('Check your email to confirm your account, then return here and sign in.');
+    } finally { authBusy = false; }
+  });
+};
+$('signout').onclick = () => run(async () => {
+  if (busy) return;
+  if (Object.values(cloud.pending).some(queue => Object.keys(queue).length)) {
+    notice('Sync pending edits before signing out.'); return;
+  }
+  try { await api('/auth/v1/logout?scope=local', { method: 'POST', token: await token() }); }
+  catch (error) { if (![400, 401, 403].includes(error.status)) throw error; }
+  leave();
+  notice('Signed out. This device’s original inventory and favorites are available.');
+});
+$('bars').onchange = () => {
+  cloud.active = $('bars').value;
+  saveCloud();
+  cancelRecipe();
+  render();
+  void sync();
+};
+$('sync').onclick = sync;
+$('create').onsubmit = event => {
+  event.preventDefault();
+  if (busy) { notice('Wait for the current sync to finish.'); return; }
+  const form = event.target;
+  const name = values(form).get('bar').trim();
+  if (!name) return;
+  run(async () => {
+    const id = crypto.randomUUID();
+    const first = cloud.bars.length === 0;
+    await rest('tahoe_bars', { method: 'POST', body: { id, name } });
+    cloud.bars.push({ id, name, role: 'owner' });
+    cloud.active = id;
+    cloud.data[id] = empty();
+    form.reset();
+    const seed = first ? guest : starter;
+    const changes = kinds.flatMap(kind => entries(seed[kind]).map(([item, value]) => ({ kind, item, value })));
+    if (changes.length) mutate(changes);
+    else { saveCloud(); render(); await sync(); }
+  });
+};
+$('import-local').onclick = () => {
+  if (!confirm('Copy this device’s inventory and favorites into the selected bar?')) return;
+  mutate(kinds.flatMap(kind => entries(guest[kind]).map(([item, value]) => ({ kind, item, value }))));
+};
+$('share').onsubmit = event => {
+  event.preventDefault();
+  const form = event.target;
+  const fields = values(form);
+  const member = fields.get('member').trim().toLowerCase();
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(member) || member === session.user.id) {
+    notice('Enter the sharing ID shown in the other person’s account.'); return;
+  }
+  const bar = active();
+  const role = fields.get('role');
+  run(async () => {
+    const query = 'tahoe_members?bar_id=eq.' + bar.id + '&user_id=eq.' + member;
+    const matches = await rest(query);
+    if (matches.length) await rest(query, { method: 'PATCH', body: { role } });
+    else await rest('tahoe_members', { method: 'POST', body: { bar_id: bar.id, user_id: member, role } });
+    form.reset();
+    await sync();
+  });
+};
+$('ingredient').onsubmit = event => {
+  event.preventDefault();
+  const form = event.target;
+  const item = values(form).get('item').trim();
+  if (!item) return;
+  form.reset();
+  $('inventory-search').value = item;
+  mutate([{ kind: 'inventory', item: key(item), value: item }]);
+};
+$('inventory-search').oninput = renderInventory;
+$('substitution').onsubmit = event => {
+  event.preventDefault();
+  const form = event.target;
+  const fields = values(form);
+  const from = key(fields.get('from'));
+  const to = fields.get('to').trim();
+  if (!from || !to || from === key(to)) { notice('Enter two different ingredients.'); return; }
+  form.reset();
+  mutate([{ kind: 'substitution', item: from, value: to }]);
+};
+function cancelRecipe() {
+  recipeEdit = '';
+  $('recipe').reset();
+  $('save-recipe').textContent = 'Add cocktail';
+  $('cancel-recipe').hidden = true;
+}
+function editRecipe(id, recipe) {
+  recipeEdit = id;
+  const fields = $('recipe').elements;
+  const [title, spirit, flavor, lines, method, garnish] = recipe;
+  fields.title.value = title;
+  fields.spirit.value = spirit;
+  fields.flavor.value = flavor;
+  fields.ingredients.value = lines.split(';').join('\n');
+  fields.method.value = method;
+  fields.garnish.value = garnish;
+  $('save-recipe').textContent = 'Save cocktail';
+  $('cancel-recipe').hidden = false;
+  $('recipe-panel').open = true;
+  fields.title.focus();
+}
+$('cancel-recipe').onclick = cancelRecipe;
+$('recipe').onsubmit = event => {
+  event.preventDefault();
+  const fields = values(event.target);
+  const recipe = ['title', 'spirit', 'flavor', 'ingredients', 'method', 'garnish'].map(field => fields.get(field).trim());
+  recipe[3] = recipe[3].split(/[;\n]/).map(line => line.trim()).filter(Boolean).join(';');
+  if (!recipe.slice(0, 4).every(Boolean)) { notice('Enter a name, spirit, flavor and ingredients.'); return; }
+  const item = recipeEdit || 'custom:' + crypto.randomUUID();
+  cancelRecipe();
+  mutate([{ kind: 'recipe', item, value: recipe }]);
+};
+$('export').onclick = () => {
+  const payload = { format: 'tahoe-v2', name: active()?.name ?? 'My bar', data: data() };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+  const link = make('a');
+  link.href = url;
+  link.download = 'Tahoe-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
+$('restore').onsubmit = event => {
+  event.preventDefault();
+  const form = event.target;
+  const file = values(form).get('backup');
+  run(async () => {
+    if (file.size > 5000000) throw new Error('Backup exceeds 5 MB.');
+    const backup = JSON.parse(await file.text());
+    if (backup.format !== 'tahoe-v2' || !backup.data) throw new Error('Choose a Tahoe v2 JSON backup.');
+    const changes = kinds.flatMap(kind => Object.entries(backup.data[kind] ?? {}).map(([item, value]) => {
+      const valid = value === false || (
+        kind === 'favorite' ? value === true :
+        kind === 'recipe' ? item.startsWith('custom:') && validRecipe(value) :
+        typeof value === 'string' && value.length > 0 && value.length <= 120);
+      if (!item || item.length > 300 || !valid) throw new Error('This backup contains an invalid entry.');
+      return { kind, item, value };
+    }));
+    if (confirm('Merge ' + changes.length + ' entries into the selected bar?')) {
+      mutate(changes);
+      form.reset();
+    }
+  });
+};
+for (const id of ['all', 'ready', 'fav']) {
+  $(id).onclick = () => {
+    mode = id;
+    for (const tab of ['all', 'ready', 'fav']) $(tab).classList.toggle('active', tab === id);
+    renderCards();
+  };
+}
+for (const id of ['q', 'spirit', 'flavor']) $(id).oninput = () => renderCards();
+$('random').onclick = () => {
+  const list = filtered();
+  if (list.length) renderCards(list[Math.floor(Math.random() * list.length)]);
+  else $('count').textContent = 'No matching cocktails. Change filters and try again.';
+};
+window.addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void sync(); });
+setInterval(() => { if (!document.hidden) void sync(); }, 15000);
+render();
+if (session) void sync();
+const redirect = new URLSearchParams(location.hash.slice(1));
+if (redirect.has('access_token') || redirect.has('error')) {
+  history.replaceState(null, '', location.pathname + location.search);
+  $('account').open = true;
+  notice(redirect.has('error') ? 'Account confirmation failed. Check your email link.'
+    : 'Account confirmed. Sign in with your email and password.');
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready)
+    .then(() => { $('offline').textContent = 'Ready for offline use.'; })
+    .catch(() => { $('offline').textContent = 'Offline setup unavailable. Open the hosted app in Safari.'; });
+} else $('offline').textContent = 'Offline setup requires a supported browser.';

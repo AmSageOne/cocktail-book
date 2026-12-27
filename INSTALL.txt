@@ -1,8 +1,16 @@
-TAHOE COCKTAIL BOOK
-1. Unzip the package in Files on iPhone or Finder on Mac.
-2. Open https://github.com/AmSageOne/cocktail-book/upload/main while signed in.
-3. Upload the six app files (index.html, manifest.json, sw.js and three PNG icons) directly into the repository root, not the ZIP or enclosing folder. Commit changes.
-4. Open https://github.com/AmSageOne/cocktail-book/settings/pages . Under Build and deployment select Deploy from a branch, main, / (root), then Save.
-5. Once deployed, open https://amsageone.github.io/cocktail-book/ in Safari. Share > Add to Home Screen > Open as Web App (if shown) > Add.
-6. Launch from the icon online and check the offline status at the bottom. Test search, filters, favorites, inventory and Surprise me. Then try airplane mode and reopen.
-Favorites and inventory are stored on this device, not synced. Public repository files are visible to others.
+TAHOE COCKTAIL BOOK 2.0
+
+1. Open https://amsageone.github.io/cocktail-book/ in Safari.
+2. Tap Share, Add to Home Screen, then Add. Enable Open as Web App if shown.
+3. Open the app online once. Wait for “Ready for offline use” near the bottom.
+4. If you already used Tahoe, open it in the same browser or Home Screen app
+   where you saved your original inventory and favorites.
+5. To sync, open Account, bars & sharing. Create and confirm an account, sign in,
+   and create your first bar on the device with your original data. Your first
+   bar copies that device’s inventory and favorites. On a different device,
+   sign in with the same account and select your bar.
+6. To share, ask the other person for the sharing ID shown under their account.
+   Select your bar, paste their ID, choose Viewer or Editor, and tap Save access.
+   Favorites are private. The bar owner can change or remove access.
+7. To back up a bar, select it, open Backup & restore and tap Download backup.
+   Repeat for each bar. Restore merges the file into the selected bar.
