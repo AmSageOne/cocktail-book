@@ -1,5 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const maxVideoSeconds = 120;
 const barLocations = ['San Francisco', 'Tahoe', 'Sun Valley', 'DC'];
 const kinds = ['inventory', 'recipe', 'substitution', 'favorite', 'rating', 'vintage'];
 function load(key, fallback) {
@@ -61,7 +62,7 @@ $('bar-tools').innerHTML = `
 </div>
 <details id="video-inventory">
   <summary>Add bottles from photos or video</summary>
-  <p>Take a photo, choose up to 6 photos, or choose a video up to 60 seconds. Keep labels close and well lit.</p>
+  <p>Take a photo, choose up to 6 photos, or choose a video up to ${maxVideoSeconds} seconds. Keep labels close and well lit.</p>
   <div id="inventory-scan-actions" class="controls">
     <button type="button" data-inventory-file="take-bar-photo">Take photo</button>
     <button type="button" data-inventory-file="bar-photos">Scan photos</button>
@@ -913,8 +914,8 @@ async function scanInventory(files, isVideo) {
         const ready = videoEvent(video, 'loadeddata');
         video.src = videoUrl;
         await ready;
-        if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 60)
-          throw new Error('Choose a playable video up to 60 seconds long.');
+        if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0 || video.duration > maxVideoSeconds)
+          throw new Error(`Choose a playable video up to ${maxVideoSeconds} seconds long.`);
       }
       const ocr = await loadBottleOcr();
       if (!stillHere()) return;
@@ -934,7 +935,7 @@ async function scanInventory(files, isVideo) {
         }
       };
       if (video) {
-        const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
+        const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2))) + Math.max(0, Math.ceil((video.duration - 60) / 7.5));
         for (let index = 0; index < frames && stillHere(); index++) {
           videoStatus('Reading video frame ' + (index + 1) + ' of ' + frames + '…');
           const seeked = videoEvent(video, 'seeked');
