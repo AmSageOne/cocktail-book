@@ -1,0 +1,8 @@
+TAHOE COCKTAIL BOOK
+1. Unzip the package in Files on iPhone or Finder on Mac.
+2. Open https://github.com/AmSageOne/cocktail-book/upload/main while signed in.
+3. Upload the six app files (index.html, manifest.json, sw.js and three PNG icons) directly into the repository root, not the ZIP or enclosing folder. Commit changes.
+4. Open https://github.com/AmSageOne/cocktail-book/settings/pages . Under Build and deployment select Deploy from a branch, main, / (root), then Save.
+5. Once deployed, open https://amsageone.github.io/cocktail-book/ in Safari. Share > Add to Home Screen > Open as Web App (if shown) > Add.
+6. Launch from the icon online and check the offline status at the bottom. Test search, filters, favorites, inventory and Surprise me. Then try airplane mode and reopen.
+Favorites and inventory are stored on this device, not synced. Public repository files are visible to others.
