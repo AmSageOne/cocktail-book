@@ -32,3 +32,9 @@ header { padding:14px 16px; padding-top:calc(14px + env(safe-area-inset-top)) }
 .results-header { display:flex; align-items:center; justify-content:space-between; gap:8px }
 .results-header p { margin:0; font-size:14px }
 .results-header button { padding:8px 12px }
+
+#signed-in-mark { display:none; border-radius:50%; background:#c9efd9; color:#203b35; font-weight:700; width:19px; height:19px; line-height:19px; text-align:center }
+#account-toggle.signed-in .account-icon { display:none }
+#account-toggle.signed-in #signed-in-mark { display:inline-block }
+.account-email { overflow-wrap:anywhere }
+#surprise-back { margin-top:8px }
