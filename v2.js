@@ -22,6 +22,8 @@ let guest = load('tahoe-guest-v2', legacy);
 let session = load('tahoe-session-v2', null);
 let cloud = session ? load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' }) : null;
 let mode = 'all';
+let removal = null;
+let shoppingLists = load('tahoe-shopping-v1', {});
 let surpriseId = '';
 let vintageOnly = false;
 let busy = false;
@@ -64,16 +66,18 @@ $('bar-tools').innerHTML = `
   </details>
 </div>
 <details id="video-inventory">
-  <summary>Add bottles from photos or video</summary>
+  <summary>Scan bottles</summary>
   <p>Take a photo, choose up to 6 photos, or choose a video up to ${maxVideoSeconds} seconds. Keep labels close and well lit.</p>
   <div id="inventory-scan-actions" class="controls">
     <button type="button" data-inventory-file="take-bar-photo">Take photo</button>
     <button type="button" data-inventory-file="bar-photos">Scan photos</button>
     <button type="button" data-inventory-file="bar-video">Scan video</button>
+    <button type="button" data-inventory-file="empty-bottle-photo">Scan empty bottle</button>
   </div>
   <input id="take-bar-photo" type="file" accept="image/*" capture="environment" hidden>
   <input id="bar-photos" type="file" accept="image/*" multiple hidden>
   <input id="bar-video" type="file" accept="video/*" hidden>
+  <input id="empty-bottle-photo" type="file" accept="image/*" capture="environment" hidden>
   <p>Photos and videos stay on this device. Review the names before adding bottles.</p>
   <p id="video-status" role="status"></p>
   <form id="video-review" hidden>
@@ -81,11 +85,33 @@ $('bar-tools').innerHTML = `
     <textarea id="video-bottles" rows="5" maxlength="4840"></textarea>
     <div id="scan-vintage"></div>
     <button id="submit-bottles">Submit bottles</button>
+    <button id="cancel-scan" type="button">Cancel</button>
   </form>
   <button type="button" id="load-suggestions" hidden>Refresh pending suggestions</button>
   <div id="video-suggestions"></div>
 </details>
+<details id="shopping-panel"><summary>Shopping list <span id="shopping-count"></span></summary>
+  <p>Saved on this device for the selected bar.</p>
+  <p id="shopping-empty">Replacement suggestions appear here when you mark bottles out of stock.</p>
+  <ul id="shopping-items"></ul>
+  <div class="controls">
+    <button type="button" id="share-shopping">Share list</button>
+    <button type="button" id="download-shopping">Download list</button>
+  </div>
+  <form id="find-shopping">
+    <label for="shopping-zip">Shopping ZIP code</label>
+    <input id="shopping-zip" name="zip" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required>
+    <button id="find-bottles">Find retailers with ChatGPT</button>
+  </form>
+  <p id="shopping-status" role="status"></p>
+</details>
 <details open><summary>Bar inventory</summary>
+  <p id="removal-status" role="status" hidden></p>
+  <div id="removal-actions" class="controls" hidden>
+    <button type="button" id="review-shopping">Review shopping list</button>
+    <button type="button" id="undo-removal">Undo removal</button>
+  </div>
+  <label for="stocked-only"><input id="stocked-only" type="checkbox"> In stock only</label>
   <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
   <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
   <p>Mark a stocked amaro, vermouth, bitters, or other modifier as vintage to find drinks that can use it.</p>
@@ -211,6 +237,142 @@ function availability(line) {
   }
   return { name, ready: Boolean(stocked), replacement: stocked || '', vintage: Boolean(stocked) && vintageStocked(key(replacement)) };
 }
+const shoppingContext = () => session ? active() && 'bar:' + active().id : 'guest';
+const shoppingList = () => shoppingLists[shoppingContext()] ?? [];
+const selectedShopping = () => shoppingList().filter(item => item.selected);
+const shoppingStatus = message => { $('shopping-status').textContent = message; };
+
+function saveShopping(list) {
+  const context = shoppingContext();
+  if (!context) return false;
+  const updated = { ...shoppingLists, [context]: list };
+  try {
+    save('tahoe-shopping-v1', updated);
+  } catch {
+    shoppingStatus('Could not save the shopping list on this device.');
+    return false;
+  }
+  shoppingLists = updated;
+  return true;
+}
+
+function removeStock(ids) {
+  if (!editable() || !shoppingContext()) return false;
+  const list = shoppingList();
+  const items = ids.map(id => ({ id, label: own(data().inventory, id), vintage: vintageStocked(id) }))
+    .filter(item => typeof item.label === 'string');
+  if (!items.length) return false;
+  const added = items.filter(item => !list.some(existing => existing.id === item.id));
+  if (added.length && !saveShopping([...list, ...added.map(({ id, label }) => ({ id, label, selected: true, note: '' }))])) return false;
+  removal = { context: shoppingContext(), items, added: added.map(item => item.id) };
+  mutate(items.flatMap(({ id, vintage }) => [
+    { kind: 'inventory', item: id, value: false },
+    ...(vintage ? [{ kind: 'vintage', item: id, value: false }] : [])
+  ]));
+  return true;
+}
+
+function updateShoppingControls() {
+  const count = selectedShopping().length;
+  $('shopping-count').textContent = count ? '(' + count + ')' : '';
+  for (const id of ['share-shopping', 'download-shopping', 'find-bottles']) $(id).disabled = !count;
+}
+
+function renderShopping(force = false) {
+  if (removal?.context !== shoppingContext()) removal = null;
+  const list = shoppingList();
+  const message = removal && editable();
+  $('removal-status').hidden = !message;
+  $('removal-actions').hidden = !message;
+  $('removal-status').textContent = message
+    ? removal.items.map(item => item.label).join(', ') + ' marked out of stock. Check your shopping list for replacements.'
+    : '';
+  $('shopping-empty').hidden = Boolean(list.length);
+  const fragment = document.createDocumentFragment();
+  for (const item of list) {
+    const row = make('li');
+    const label = make('label');
+    const check = make('input');
+    check.type = 'checkbox';
+    check.checked = item.selected;
+    check.onchange = () => {
+      const saved = saveShopping(shoppingList().map(entry => entry.id === item.id ? { ...entry, selected: check.checked } : entry));
+      if (!saved) check.checked = !check.checked;
+      updateShoppingControls();
+    };
+    label.append(check, document.createTextNode(' ' + item.label));
+    const note = make('input');
+    note.type = 'text';
+    note.value = item.note;
+    note.maxLength = 120;
+    note.placeholder = 'Size, quantity or note';
+    note.setAttribute('aria-label', 'Shopping note for ' + item.label);
+    note.onchange = () => {
+      const saved = saveShopping(shoppingList().map(entry => entry.id === item.id ? { ...entry, note: note.value.trim() } : entry));
+      if (!saved) note.value = shoppingList().find(entry => entry.id === item.id)?.note ?? '';
+    };
+    row.append(label, note, button('Remove from list', () => {
+      if (saveShopping(shoppingList().filter(entry => entry.id !== item.id))) renderShopping(true);
+    }));
+    fragment.append(row);
+  }
+  const items = $('shopping-items');
+  if (force || !items.contains(document.activeElement)) items.replaceChildren(fragment);
+  updateShoppingControls();
+}
+
+$('review-shopping').onclick = () => {
+  $('shopping-panel').open = true;
+  $('shopping-panel').querySelector('summary').focus();
+};
+$('undo-removal').onclick = () => {
+  if (!removal || removal.context !== shoppingContext() || !editable()) return;
+  const { items, added } = removal;
+  if (!saveShopping(shoppingList().filter(item => !added.includes(item.id)))) return;
+  removal = null;
+  mutate(items.filter(({ id }) => !own(data().inventory, id)).flatMap(({ id, label, vintage }) => [
+    { kind: 'inventory', item: id, value: label },
+    ...(vintage ? [{ kind: 'vintage', item: id, value: true }] : [])
+  ]));
+  renderShopping();
+};
+
+const shoppingTitle = () => (active()?.name ?? 'My Bar') + ' shopping list';
+const shoppingText = () => [shoppingTitle(), ...selectedShopping()
+  .map(item => '- ' + item.label + (item.note ? ' — ' + item.note : ''))].join('\n');
+
+$('share-shopping').onclick = async () => {
+  if (!selectedShopping().length) return;
+  try {
+    if (navigator.share) await navigator.share({ title: shoppingTitle(), text: shoppingText() });
+    else {
+      await navigator.clipboard.writeText(shoppingText());
+      shoppingStatus('Shopping list copied. Paste it into a text or email.');
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError') shoppingStatus('Sharing is unavailable here. Download the list to send it.');
+  }
+};
+$('download-shopping').onclick = () => {
+  if (!selectedShopping().length) return;
+  const url = URL.createObjectURL(new Blob([shoppingText()], { type: 'text/plain' }));
+  const link = make('a');
+  link.href = url;
+  link.download = 'bar-shopping-list.txt';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+$('find-shopping').onsubmit = event => {
+  event.preventDefault();
+  const zip = $('shopping-zip').value;
+  if (!selectedShopping().length || !/^[0-9]{5}$/.test(zip)) return;
+  const prompt = 'Research current retailer listings for the shopping list below near US ZIP ' + zip
+    + '. For each bottle, verify the name and requested size, list the retailer, price and stock where available, '
+    + 'say whether pickup or delivery is offered for this ZIP, and link to the retailer product page. '
+    + 'Flag unverified availability and clearly identify substitutions. Do not place an order.\n\n' + shoppingText();
+  window.open('https://chatgpt.com/?q=' + encodeURIComponent(prompt), '_blank', 'noopener,noreferrer');
+};
+
 function renderInventory() {
   const items = new Map();
   for (const [, recipe] of catalog()) {
@@ -225,16 +387,15 @@ function renderInventory() {
   const filter = key($('inventory-search').value);
   $('inventory').replaceChildren();
   for (const [id, label] of [...items].sort((a, b) => a[1].localeCompare(b[1]))) {
-    if (!id.includes(filter)) continue;
+    if (!id.includes(filter) || ($('stocked-only').checked && !own(data().inventory, id))) continue;
     const row = make('label');
     const check = make('input');
     check.type = 'checkbox';
     check.checked = Boolean(own(data().inventory, id));
     check.disabled = !editable();
     check.onchange = () => {
-      const changes = [{ kind: 'inventory', item: id, value: check.checked ? label : false }];
-      if (!check.checked && own(data().vintage, id) === true) changes.push({ kind: 'vintage', item: id, value: false });
-      mutate(changes);
+      if (check.checked) mutate([{ kind: 'inventory', item: id, value: label }]);
+      else if (!removeStock([id])) check.checked = true;
     };
     row.append(check, make('span', label));
     if (check.checked) {
@@ -395,6 +556,7 @@ function render() {
   }
   renderVideoInventory();
   renderInventory();
+  renderShopping();
   renderCards();
 }
 function validRecipe(recipe) {
@@ -611,6 +773,7 @@ $('ingredient').onsubmit = event => {
   mutate([{ kind: 'inventory', item: key(item), value: item }]);
 };
 $('inventory-search').oninput = renderInventory;
+$('stocked-only').onchange = renderInventory;
 $('substitution').onsubmit = event => {
   event.preventDefault();
   const form = event.target;
@@ -735,6 +898,7 @@ setInterval(() => { if (!document.hidden) void sync(); }, 15000);
 
 let videoContext = null;
 let mediaScan;
+let scanningEmpty = false;
 const scanVintage = new Map();
 const scanVintageEvidence = new Map();
 const scanLabelPreviews = new Map();
@@ -794,7 +958,7 @@ function scanBottleNames() {
 function renderScanVintage() {
   const list = $('scan-vintage');
   list.replaceChildren();
-  if (!editable()) return;
+  if (!editable() || scanningEmpty) return;
   for (const label of scanBottleNames().slice(0, 40)) {
     const id = key(label);
     const evidence = scanVintageEvidence.get(id);
@@ -814,6 +978,7 @@ function renderScanVintage() {
 }
 $('video-bottles').oninput = renderScanVintage;
 function clearScanReview() {
+  scanningEmpty = false;
   $('video-bottles').value = '';
   $('video-review').hidden = true;
   scanVintage.clear();
@@ -821,18 +986,30 @@ function clearScanReview() {
   scanLabelPreviews.clear();
   $('scan-vintage').replaceChildren();
 }
+$('cancel-scan').onclick = () => {
+  if (mediaScan) mediaScan.cancelled = true;
+  clearScanReview();
+  videoStatus('');
+  renderVideoInventory();
+};
 const scanButtons = [...$('inventory-scan-actions').querySelectorAll('button')];
 const videoStatus = message => { $('video-status').textContent = message; };
 const currentVideoContext = () => session ? active() && session.user.id + ':' + active().id : 'guest';
 function renderVideoInventory() {
   const context = currentVideoContext();
   $('load-suggestions').hidden = !active()?.owner_id;
-  for (const control of scanButtons) control.disabled = !context || Boolean(mediaScan);
-  $('submit-bottles').textContent = editable() ? 'Add bottles to this bar' : 'Send for approval';
+  for (const control of scanButtons) {
+    control.disabled = !context || Boolean(mediaScan)
+      || (control.dataset.inventoryFile === 'empty-bottle-photo' && !editable());
+  }
+  if (videoContext !== context) {
+    if (mediaScan) mediaScan.cancelled = true;
+    clearScanReview();
+  }
+  $('submit-bottles').textContent = scanningEmpty ? 'Confirm out of stock'
+    : editable() ? 'Add bottles to this bar' : 'Send for approval';
   if (videoContext === context) return;
   videoContext = context;
-  if (mediaScan) mediaScan.cancelled = true;
-  clearScanReview();
   $('video-suggestions').replaceChildren();
   videoStatus(context ? '' : 'Select a bar to scan your bottles.');
 }
@@ -909,7 +1086,7 @@ function drawScanFrame(canvas, source, width, height) {
   canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
 }
 
-async function scanInventory(files, isVideo) {
+async function scanInventory(files, isVideo, emptyBottle) {
   const context = currentVideoContext();
   if (!context || mediaScan || $('submit-bottles').disabled || !files.length) return;
   const size = files.reduce((total, file) => total + file.size, 0);
@@ -926,6 +1103,11 @@ async function scanInventory(files, isVideo) {
     }
   }
   for (const [id, label] of entries(data().inventory)) labels.set(id, label);
+  if (scanningEmpty !== emptyBottle || emptyBottle) clearScanReview();
+  scanningEmpty = emptyBottle;
+  if (emptyBottle) {
+    for (const id of labels.keys()) if (!own(data().inventory, id)) labels.delete(id);
+  }
   const scan = {};
   mediaScan = scan;
   const stillHere = () => mediaScan === scan && !scan.cancelled && currentVideoContext() === context;
@@ -1014,7 +1196,8 @@ async function scanInventory(files, isVideo) {
         if (earlier || date) evidence.set(id, earlier || 'Label reads ' + date + '.');
       }
       const matches = matchBottleLabels(samples.map(bottleText), labels)
-        .filter(label => evidence.has(key(label)) || labelReferences.has(key(label)) || !own(data().inventory, key(label)));
+        .filter(label => emptyBottle ? Boolean(own(data().inventory, key(label)))
+          : evidence.has(key(label)) || labelReferences.has(key(label)) || !own(data().inventory, key(label)));
       const combined = [...new Map([...matches, ...scanBottleNames()].map(label => [key(label), label])).values()];
       const next = combined.join('\n');
       const full = combined.length > 40 || next.length > 4840;
@@ -1026,6 +1209,8 @@ async function scanInventory(files, isVideo) {
       }
       $('video-review').hidden = false;
       const result = full ? 'Submit or shorten your current list before scanning more bottles.'
+        : emptyBottle ? (matches.length ? 'Keep only the stocked bottle you want to remove, then confirm.'
+          : 'No stocked bottle matched. Enter the exact inventory name or cancel and search My Bar.')
         : matches.length ? 'Review the bottle names and vintage checkboxes before submitting.'
         : 'No new labels matched. You can enter missed bottles below.';
       videoStatus((unreadable ? unreadable + ' photo(s) could not be read. Try JPEG or PNG. ' : '') + result);
@@ -1055,7 +1240,7 @@ for (const control of scanButtons) {
   input.onchange = () => {
     const files = [...input.files];
     input.value = '';
-    void scanInventory(files, input.id === 'bar-video');
+    void scanInventory(files, input.id === 'bar-video', input.id === 'empty-bottle-photo');
   };
 }
 
@@ -1066,6 +1251,18 @@ $('video-review').onsubmit = async event => {
   const bottles = scanBottleNames();
   if (!context || !bottles.length || bottles.length > 40 || bottles.some(label => label.length > 120)) {
     videoStatus('Enter 1–40 bottle names, up to 120 characters each.'); return;
+  }
+  if (scanningEmpty) {
+    if (!editable() || bottles.length !== 1 || !own(data().inventory, key(bottles[0]))) {
+      videoStatus('Enter exactly one stocked bottle name to mark it out of stock.');
+      return;
+    }
+    if (removeStock([key(bottles[0])])) {
+      clearScanReview();
+      renderVideoInventory();
+      videoStatus('Bottle marked out of stock. Check the shopping list for its replacement.');
+    } else videoStatus('Could not save the removal. Check the shopping list status.');
+    return;
   }
   const items = bottles.filter(label => !own(data().inventory, key(label)));
   $('submit-bottles').disabled = true;
