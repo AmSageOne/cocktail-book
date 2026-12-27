@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const kinds = ['inventory', 'recipe', 'substitution', 'favorite', 'rating'];
+const kinds = ['inventory', 'recipe', 'substitution', 'favorite', 'rating', 'vintage'];
 function load(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
   catch { return fallback; }
@@ -20,6 +20,7 @@ let guest = load('tahoe-guest-v2', legacy);
 let session = load('tahoe-session-v2', null);
 let cloud = session ? load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' }) : null;
 let mode = 'all';
+let vintageOnly = false;
 let busy = false;
 let authBusy = false;
 let recipeEdit = '';
@@ -90,6 +91,7 @@ $('bar-tools').innerHTML = `
 <details><summary>Bar inventory</summary>
   <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
   <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
+  <p>Mark a stocked amaro, vermouth, bitters, or other modifier as vintage to find drinks that can use it.</p>
   <input id="inventory-search" type="search" placeholder="Find an ingredient" aria-label="Find an ingredient">
   <div id="inventory"></div>
 </details>
@@ -149,13 +151,19 @@ function catalog() {
     .concat(entries(data().recipe).filter(([, recipe]) => validRecipe(recipe)));
 }
 function ingredients(recipe) { return recipe[3].split(';').map(line => line.trim()).filter(Boolean); }
+function vintageStocked(id) {
+  return Boolean(own(data().inventory, id)) && own(data().vintage, id) === true;
+}
 function availability(line) {
   const name = ingredientName(line);
+  const id = key(name);
   const inventory = data().inventory;
-  if (own(inventory, key(name))) return { name, ready: true };
-  const replacement = own(data().substitution, key(name));
+  const replacement = own(data().substitution, id);
   const stocked = typeof replacement === 'string' && own(inventory, key(replacement));
-  return { name, ready: Boolean(stocked), replacement: stocked || '' };
+  if (own(inventory, id) && (!vintageOnly || vintageStocked(id) || !stocked || !vintageStocked(key(replacement)))) {
+    return { name, ready: true, vintage: vintageStocked(id) };
+  }
+  return { name, ready: Boolean(stocked), replacement: stocked || '', vintage: Boolean(stocked) && vintageStocked(key(replacement)) };
 }
 function renderInventory() {
   const items = new Map();
@@ -177,14 +185,38 @@ function renderInventory() {
     check.type = 'checkbox';
     check.checked = Boolean(own(data().inventory, id));
     check.disabled = !editable();
-    check.onchange = () => mutate([{ kind: 'inventory', item: id, value: check.checked ? label : false }]);
+    check.onchange = () => {
+      const changes = [{ kind: 'inventory', item: id, value: check.checked ? label : false }];
+      if (!check.checked && own(data().vintage, id) === true) changes.push({ kind: 'vintage', item: id, value: false });
+      mutate(changes);
+    };
     row.append(check, make('span', label));
+    if (check.checked) {
+      const vintage = vintageStocked(id);
+      if (editable()) {
+        const toggle = button(vintage ? 'Vintage ✓' : 'Mark vintage', event => {
+          event.preventDefault();
+          mutate([{ kind: 'vintage', item: id, value: !vintage }]);
+        });
+        toggle.setAttribute('aria-label', 'Vintage modifier: ' + label);
+        toggle.setAttribute('aria-pressed', String(vintage));
+        row.append(toggle);
+      } else if (vintage) {
+        row.append(make('small', 'Vintage'));
+      }
+    }
     if (check.checked && editable()) row.append(button('Rename', event => {
       event.preventDefault();
       const next = prompt('Ingredient name', label)?.trim();
       if (next && next.length <= 120) {
         const changes = [{ kind: 'inventory', item: key(next), value: next }];
-        if (key(next) !== id) changes.unshift({ kind: 'inventory', item: id, value: false });
+        if (key(next) !== id) {
+          changes.unshift({ kind: 'inventory', item: id, value: false });
+          if (vintageStocked(id)) changes.push(
+            { kind: 'vintage', item: id, value: false },
+            { kind: 'vintage', item: key(next), value: true }
+          );
+        }
         mutate(changes);
       }
     }));
@@ -198,7 +230,8 @@ function filtered() {
     && (!$('spirit').value || recipe[1] === $('spirit').value)
     && (!$('flavor').value || recipe[2] === $('flavor').value)
     && (mode !== 'ready' || ingredients(recipe).every(line => availability(line).ready))
-    && (mode !== 'fav' || own(data().favorite, id) === true));
+    && (mode !== 'fav' || own(data().favorite, id) === true)
+    && (!vintageOnly || ingredients(recipe).some(line => availability(line).vintage)));
 }
 function ratingControl(id, title) {
   const group = make('div');
@@ -235,6 +268,7 @@ function renderCards(one) {
   $('count').textContent = list.length + ' of ' + catalog().length + ' cocktails'
     + (one ? ' · Surprise selection' : '');
   $('cards').replaceChildren();
+  if (vintageOnly && !list.length) $('cards').append(make('p', 'No matching cocktails. Mark a stocked modifier as vintage in Bar inventory, or adjust your filters.'));
   for (const [id, recipe] of list) {
     const card = make('article');
     const favorite = own(data().favorite, id) === true;
@@ -246,19 +280,23 @@ function renderCards(one) {
     star.setAttribute('aria-label', 'Toggle favorite for ' + recipe[0]);
     star.setAttribute('aria-pressed', String(favorite));
     const lines = ingredients(recipe);
-    const missing = lines.map(availability).filter(item => !item.ready).map(item => item.name);
+    const available = lines.map(availability);
+    const missing = available.filter(item => !item.ready).map(item => item.name);
+    const vintage = [...new Set(available.filter(item => item.vintage).map(item => item.replacement || item.name))];
     const details = make('details');
     details.open = Boolean(one);
     const list = make('ul');
-    for (const line of lines) {
-      const replacement = availability(line).replacement;
-      list.append(make('li', replacement ? line + ' · use ' + replacement : line));
+    for (const [index, line] of lines.entries()) {
+      const { replacement, vintage } = available[index];
+      const description = replacement ? line + ' · use ' + replacement : line;
+      list.append(make('li', description + (vintage ? ' · Vintage' : '')));
     }
     details.append(make('summary', 'Recipe & method'), list,
       make('p', methods[recipe[4]] ?? recipe[4]), make('p', 'Garnish: ' + recipe[5]));
     card.append(star, make('h2', recipe[0]), make('div', recipe[1] + ' · ' + recipe[2], 'tag'),
       make('p', missing.length ? 'Missing: ' + missing.join(', ') : '✓ Ingredients available',
         missing.length ? 'missing' : 'ready'), ratingControl(id, recipe[0]), details);
+    if (vintage.length) card.insertBefore(make('p', 'Vintage modifier: ' + vintage.join(', '), 'tag'), details);
     if (id.startsWith('custom:') && editable()) {
       card.append(button('Edit', () => editRecipe(id, recipe)), button('Remove', () => {
         if (confirm('Remove ' + recipe[0] + '?')) mutate([{ kind: 'recipe', item: id, value: false }]);
@@ -617,6 +655,7 @@ $('restore').onsubmit = event => {
       const valid = value === false || (
         kind === 'favorite' ? value === true :
         kind === 'rating' ? validRating(value) :
+        kind === 'vintage' ? value === true :
         kind === 'recipe' ? item.startsWith('custom:') && validRecipe(value) :
         typeof value === 'string' && value.length > 0 && value.length <= 120);
       if (!item || item.length > 300 || !valid) throw new Error('This backup contains an invalid entry.');
@@ -628,6 +667,15 @@ $('restore').onsubmit = event => {
     }
   });
 };
+const vintageFilter = button('Vintage Only', () => {
+  vintageOnly = !vintageOnly;
+  vintageFilter.classList.toggle('active', vintageOnly);
+  vintageFilter.setAttribute('aria-pressed', String(vintageOnly));
+  renderCards();
+});
+vintageFilter.setAttribute('aria-pressed', 'false');
+vintageFilter.title = 'Show cocktails that use a stocked vintage modifier';
+$('random').before(vintageFilter);
 for (const id of ['all', 'ready', 'fav']) {
   $(id).onclick = () => {
     mode = id;
