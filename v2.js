@@ -22,6 +22,7 @@ let guest = load('tahoe-guest-v2', legacy);
 let session = load('tahoe-session-v2', null);
 let cloud = session ? load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' }) : null;
 let mode = 'all';
+let surpriseId = '';
 let vintageOnly = false;
 let busy = false;
 let authBusy = false;
@@ -55,7 +56,9 @@ $('bar-tools').innerHTML = `
     <button type="button" id="sync">Sync now</button>
   </form>
   <div id="cloud-status"></div>
-  <details id="account"><summary>Account, bars & sharing</summary>
+  <details id="account"><summary>Account</summary>
+    <button type="button" class="account-home">← Back to Cocktails</button>
+    <p id="account-email" class="account-email"></p>
     <button id="import-local">Copy this device’s inventory, favorites and ratings to bar</button>
     <button id="signout">Sign out</button>
   </details>
@@ -117,6 +120,7 @@ $('bar-tools').innerHTML = `
 $('account-area').insertAdjacentHTML('afterbegin', `
 <details id="signin-panel">
   <summary>Sign in to sync and use shared bars</summary>
+  <button type="button" class="account-home">← Back to Cocktails</button>
   <form id="auth">
     <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
     <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
@@ -142,6 +146,7 @@ for (const id of ['account', 'signin-panel']) {
   };
 }
 function showBar(open) {
+  setAccountOpen(false);
   $('bar-tools').hidden = !open;
   $('cocktails-view').hidden = open;
   for (const [id, selected] of [['show-cocktails', !open], ['show-bar', open]]) {
@@ -151,6 +156,12 @@ function showBar(open) {
 }
 $('show-bar').onclick = () => showBar(true);
 $('show-cocktails').onclick = () => showBar(false);
+for (const link of document.querySelectorAll('.account-home')) {
+  link.onclick = () => {
+    showBar(false);
+    $('show-cocktails').focus();
+  };
+}
 
 for (const method of Object.keys(methods)) $('method').add(new Option(method, method));
 const notice = message => {
@@ -298,8 +309,13 @@ function ratingControl(id, title) {
   display();
   return group;
 }
-function renderCards(one) {
-  const list = one ? [one] : filtered();
+function renderCards() {
+  const matches = filtered();
+  const one = matches.find(([id]) => id === surpriseId);
+  if (!one) surpriseId = '';
+  const list = one ? [one] : matches;
+  $('surprise-back').hidden = !one;
+  $('random').textContent = one ? 'Pick another' : 'Surprise me';
   $('count').textContent = list.length + ' of ' + catalog().length + ' cocktails'
     + (one ? ' · Surprise selection' : '');
   $('cards').replaceChildren();
@@ -309,7 +325,7 @@ function renderCards(one) {
     const favorite = own(data().favorite, id) === true;
     const star = button(favorite ? '♥' : '♡', () => {
       mutate([{ kind: 'favorite', item: id, value: !favorite }], false);
-      renderCards(one);
+      renderCards();
     }, !canFavorite());
     star.className = 'star';
     star.setAttribute('aria-label', 'Toggle favorite for ' + recipe[0]);
@@ -328,7 +344,9 @@ function renderCards(one) {
     }
     details.append(make('summary', 'Recipe & method'), list,
       make('p', methods[recipe[4]] ?? recipe[4]), make('p', 'Garnish: ' + recipe[5]));
-    card.append(star, make('h2', recipe[0]), make('div', recipe[1] + ' · ' + recipe[2], 'tag'),
+    const heading = make('h2', recipe[0]);
+    if (one) heading.tabIndex = -1;
+    card.append(star, heading, make('div', recipe[1] + ' · ' + recipe[2], 'tag'),
       make('p', missing.length ? 'Missing: ' + missing.join(', ') : '✓ Ingredients available',
         missing.length ? 'missing' : 'ready'), ratingControl(id, recipe[0]), details);
     if (vintage.length) card.insertBefore(make('p', 'Vintage modifier: ' + vintage.join(', '), 'tag'), details);
@@ -344,6 +362,9 @@ function render() {
   $('signin-panel').hidden = Boolean(session);
   $('account').hidden = !session;
   $('account-label').textContent = session ? 'Account' : 'Sign in';
+  $('account-email').textContent = session ? 'Signed in as ' + (session.user.email || 'your account') : '';
+  $('account-toggle').classList.toggle('signed-in', Boolean(session));
+  $('account-toggle').setAttribute('aria-label', session ? 'Account, signed in' : 'Sign in');
   $('account-toggle').setAttribute('aria-controls', accountPanel().id);
   $('account-toggle').setAttribute('aria-expanded', String(accountPanel().open));
   $('account-toggle').hidden = false;
@@ -667,6 +688,7 @@ $('restore').onsubmit = event => {
   });
 };
 const vintageFilter = button('Vintage Only', () => {
+  surpriseId = '';
   vintageOnly = !vintageOnly;
   vintageFilter.classList.toggle('active', vintageOnly);
   vintageFilter.setAttribute('aria-pressed', String(vintageOnly));
@@ -678,6 +700,7 @@ $('extra-filters').append(vintageFilter);
 for (const id of ['all', 'ready', 'fav']) {
   $(id).onclick = () => {
     mode = id;
+    surpriseId = '';
     for (const tab of ['all', 'ready', 'fav']) {
       $(tab).classList.toggle('active', tab === id);
       $(tab).setAttribute('aria-pressed', String(tab === id));
@@ -685,11 +708,26 @@ for (const id of ['all', 'ready', 'fav']) {
     renderCards();
   };
 }
-for (const id of ['q', 'spirit', 'flavor']) $(id).oninput = () => renderCards();
+for (const id of ['q', 'spirit', 'flavor']) $(id).oninput = () => {
+  surpriseId = '';
+  renderCards();
+};
+$('surprise-back').onclick = () => {
+  surpriseId = '';
+  renderCards();
+  $('random').focus();
+};
 $('random').onclick = () => {
-  const list = filtered();
-  if (list.length) renderCards(list[Math.floor(Math.random() * list.length)]);
-  else $('count').textContent = 'No matching cocktails. Change filters and try again.';
+  const matches = filtered();
+  if (!matches.length) {
+    $('count').textContent = 'No matching cocktails. Try All or change your filters.';
+    return;
+  }
+  const choices = matches.length > 1 ? matches.filter(([id]) => id !== surpriseId) : matches;
+  surpriseId = choices[Math.floor(Math.random() * choices.length)][0];
+  renderCards();
+  $('cards').querySelector('h2')?.focus();
+  if (matches.length === 1) $('count').textContent = 'Only one cocktail matches your filters.';
 };
 window.addEventListener('online', sync);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void sync(); });
