@@ -106,6 +106,11 @@ $('bar-tools').innerHTML = `
   <p id="shopping-status" role="status"></p>
 </details>
 <details open><summary>Bar inventory</summary>
+  <div class="controls">
+    <button type="button" id="share-inventory">Share inventory</button>
+    <button type="button" id="download-inventory">Download inventory</button>
+  </div>
+  <p id="inventory-export-status" role="status" hidden></p>
   <p id="removal-status" role="status" hidden></p>
   <div id="removal-actions" class="controls" hidden>
     <button type="button" id="review-shopping">Review shopping list</button>
@@ -341,26 +346,33 @@ const shoppingTitle = () => (active()?.name ?? 'My Bar') + ' shopping list';
 const shoppingText = () => [shoppingTitle(), ...selectedShopping()
   .map(item => '- ' + item.label + (item.note ? ' — ' + item.note : ''))].join('\n');
 
-$('share-shopping').onclick = async () => {
-  if (!selectedShopping().length) return;
+async function shareText(title, text, status, copiedMessage, unavailableMessage) {
   try {
-    if (navigator.share) await navigator.share({ title: shoppingTitle(), text: shoppingText() });
+    if (navigator.share) await navigator.share({ title, text });
     else {
-      await navigator.clipboard.writeText(shoppingText());
-      shoppingStatus('Shopping list copied. Paste it into a text or email.');
+      await navigator.clipboard.writeText(text);
+      status(copiedMessage);
     }
   } catch (error) {
-    if (error.name !== 'AbortError') shoppingStatus('Sharing is unavailable here. Download the list to send it.');
+    if (error.name !== 'AbortError') status(unavailableMessage);
   }
-};
-$('download-shopping').onclick = () => {
-  if (!selectedShopping().length) return;
-  const url = URL.createObjectURL(new Blob([shoppingText()], { type: 'text/plain' }));
+}
+function downloadText(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
   const link = make('a');
   link.href = url;
-  link.download = 'bar-shopping-list.txt';
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('share-shopping').onclick = () => {
+  if (!selectedShopping().length) return;
+  return shareText(shoppingTitle(), shoppingText(), shoppingStatus,
+    'Shopping list copied. Paste it into a text or email.',
+    'Sharing is unavailable here. Download the list to send it.');
+};
+$('download-shopping').onclick = () => {
+  if (selectedShopping().length) downloadText('bar-shopping-list.txt', shoppingText());
 };
 $('find-shopping').onsubmit = event => {
   event.preventDefault();
@@ -373,7 +385,39 @@ $('find-shopping').onsubmit = event => {
   window.open('https://chatgpt.com/?q=' + encodeURIComponent(prompt), '_blank', 'noopener,noreferrer');
 };
 
+function inventoryExport() {
+  const bar = active();
+  if (session && !bar) return null;
+  const name = bar?.name ?? 'My Bar';
+  const title = name + ' inventory';
+  const stocked = entries(data().inventory)
+    .filter(([, label]) => typeof label === 'string')
+    .sort((a, b) => a[1].localeCompare(b[1]));
+  const lines = stocked.map(([id, label]) => '- ' + label + (vintageStocked(id) ? ' (vintage)' : ''));
+  const heading = stocked.length ? stocked.length + ' in stock' : 'Nothing in stock';
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'bar';
+  return { title, filename: slug + '-inventory.txt', text: [title, heading, '', ...lines].join('\n').trimEnd() + '\n' };
+}
+function inventoryExportStatus(message) {
+  const status = $('inventory-export-status');
+  status.textContent = message;
+  status.hidden = !message;
+}
+$('share-inventory').onclick = () => {
+  const file = inventoryExport();
+  if (!file) return;
+  inventoryExportStatus('');
+  return shareText(file.title, file.text, inventoryExportStatus,
+    'Inventory copied. Paste it into Messages or email.',
+    'Sharing is unavailable here. Download the inventory to send it.');
+};
+$('download-inventory').onclick = () => {
+  const file = inventoryExport();
+  if (file) downloadText(file.filename, file.text);
+};
+
 function renderInventory() {
+  for (const id of ['share-inventory', 'download-inventory']) $(id).disabled = Boolean(session && !active());
   const items = new Map();
   for (const [, recipe] of catalog()) {
     for (const line of ingredients(recipe)) {
@@ -752,6 +796,7 @@ $('signout').onclick = () => run(async () => {
   notice('Signed out. This device’s original inventory and favorites are available.');
 });
 $('bars').onchange = () => {
+  inventoryExportStatus('');
   cloud.active = $('bars').value;
   saveCloud();
   cancelRecipe();
