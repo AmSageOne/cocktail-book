@@ -66,25 +66,31 @@ $('bar-tools').innerHTML = `
     <button id="signout">Sign out</button>
   </div>
 </details>
+<section id="video-inventory" aria-labelledby="inventory-scan-heading">
+  <h2 id="inventory-scan-heading">Update inventory from photos or video</h2>
+  <p>Take a photo, choose up to 6 photos, or choose a video up to 60 seconds. Keep labels close and well lit.</p>
+  <div id="inventory-scan-actions" class="controls">
+    <button type="button" data-inventory-file="take-bar-photo">Take photo</button>
+    <button type="button" data-inventory-file="bar-photos">Scan photos</button>
+    <button type="button" data-inventory-file="bar-video">Scan video</button>
+  </div>
+  <input id="take-bar-photo" type="file" accept="image/*" capture="environment" hidden>
+  <input id="bar-photos" type="file" accept="image/*" multiple hidden>
+  <input id="bar-video" type="file" accept="video/*" hidden>
+  <p>Photos and videos stay on this device. Review the names before adding bottles.</p>
+  <p id="video-status" role="status"></p>
+  <form id="video-review" hidden>
+    <label for="video-bottles">Review bottle names, one per line</label>
+    <textarea id="video-bottles" rows="5" maxlength="4840"></textarea>
+    <button id="submit-bottles">Submit bottles</button>
+  </form>
+  <button type="button" id="load-suggestions" hidden>Refresh pending suggestions</button>
+  <div id="video-suggestions"></div>
+</section>
 <details><summary>Bar inventory</summary>
   <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
   <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
   <input id="inventory-search" type="search" placeholder="Find an ingredient" aria-label="Find an ingredient">
-  <details id="video-inventory" hidden>
-    <summary>Update inventory from video</summary>
-    <p>Choose a short video with clear, well-lit labels. The app reads labels on this device. Only confirmed bottle names are shared.</p>
-    <input id="bar-video" type="file" accept="video/*" aria-label="Bar shelf video">
-    <button type="button" id="scan-video">Scan bottle labels</button>
-    <p id="video-status" role="status"></p>
-    <form id="video-review" hidden>
-      <label>Review bottle names, one per line
-        <textarea id="video-bottles" rows="5" maxlength="4840"></textarea>
-      </label>
-      <button id="submit-bottles">Submit bottles</button>
-    </form>
-    <button type="button" id="load-suggestions">Refresh pending suggestions</button>
-    <div id="video-suggestions"></div>
-  </details>
   <div id="inventory"></div>
 </details>
 <details id="recipe-panel"><summary>Custom cocktails</summary>
@@ -639,21 +645,23 @@ window.addEventListener('online', sync);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void sync(); });
 setInterval(() => { if (!document.hidden) void sync(); }, 15000);
 
-let videoContext;
-let videoScan;
+let videoContext = null;
+let mediaScan;
+const scanButtons = [...$('inventory-scan-actions').querySelectorAll('button')];
 const videoStatus = message => { $('video-status').textContent = message; };
-const currentVideoContext = () => active() && session.user.id + ':' + active().id;
+const currentVideoContext = () => session ? active() && session.user.id + ':' + active().id : 'guest';
 function renderVideoInventory() {
   const context = currentVideoContext();
-  $('video-inventory').hidden = !context;
+  $('load-suggestions').hidden = !active();
+  for (const control of scanButtons) control.disabled = !context || Boolean(mediaScan);
   $('submit-bottles').textContent = editable() ? 'Add bottles to this bar' : 'Send for approval';
   if (videoContext === context) return;
   videoContext = context;
-  $('bar-video').value = '';
+  if (mediaScan) mediaScan.cancelled = true;
   $('video-bottles').value = '';
   $('video-review').hidden = true;
   $('video-suggestions').replaceChildren();
-  videoStatus('');
+  videoStatus(context ? '' : 'Create or select a bar to scan your bottles.');
 }
 
 function videoEvent(video, name) {
@@ -704,13 +712,22 @@ function matchBottleLabels(samples, labels) {
     .map(([, label]) => [key(label), label])).values()].sort((a, b) => a.localeCompare(b));
 }
 
-$('scan-video').onclick = async () => {
+function drawScanFrame(canvas, source, width, height) {
+  const scale = Math.min(1, 1800 / Math.max(width, height));
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+}
+
+async function scanInventory(files, isVideo) {
   const context = currentVideoContext();
-  const file = $('bar-video').files[0];
-  if (!context || videoScan) return;
-  if (!file) { videoStatus('Choose a video first.'); return; }
-  if (file.size > 100 * 1024 * 1024) { videoStatus('Choose a video under 100 MB.'); return; }
-  const selectedBar = active().id;
+  if (!context || mediaScan || $('submit-bottles').disabled || !files.length) return;
+  const size = files.reduce((total, file) => total + file.size, 0);
+  if (files.length > 6 || size > 100 * 1024 * 1024) {
+    videoStatus('Choose up to 6 photos or 1 video, under 100 MB total.');
+    return;
+  }
+
   const labels = new Map(Object.entries(starter.inventory));
   for (const [, recipe] of catalog()) {
     for (const line of recipe[3].split(';')) {
@@ -719,72 +736,115 @@ $('scan-video').onclick = async () => {
     }
   }
   for (const [id, label] of entries(data().inventory)) labels.set(id, label);
-  const video = document.createElement('video');
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-  const source = URL.createObjectURL(file);
+  const scan = {};
+  mediaScan = scan;
+  const stillHere = () => mediaScan === scan && !scan.cancelled && currentVideoContext() === context;
+  for (const control of scanButtons) control.disabled = true;
+  $('submit-bottles').disabled = true;
+  videoStatus('Loading label reader…');
+
+  const video = isVideo ? document.createElement('video') : null;
+  const videoUrl = video ? URL.createObjectURL(files[0]) : null;
+  const canvas = document.createElement('canvas');
+  const samples = [];
   let worker;
-  let expired = false;
   let timer;
-  videoScan = true;
-  $('scan-video').disabled = true;
-  $('video-review').hidden = true;
-  videoStatus('Loading video and label reader…');
-  const stillHere = () => !expired && currentVideoContext() === context && active()?.id === selectedBar;
+  let unreadable = 0;
   try {
     await Promise.race([new Promise((_, reject) => {
-      timer = setTimeout(() => { expired = true; reject(new Error('The scan timed out. Try a shorter video.')); }, 90000);
+      timer = setTimeout(() => reject(new Error('The scan timed out. Try fewer photos or a shorter video.')), 90000);
     }), (async () => {
-      const ready = videoEvent(video, 'loadeddata');
-      video.src = source;
-      await ready;
-      if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 60)
-        throw new Error('Choose a playable video up to 60 seconds long.');
+      if (video) {
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        const ready = videoEvent(video, 'loadeddata');
+        video.src = videoUrl;
+        await ready;
+        if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 60)
+          throw new Error('Choose a playable video up to 60 seconds long.');
+      }
       const ocr = await loadBottleOcr();
       if (!stillHere()) return;
-      worker = await ocr.createWorker('eng');
-      if (!stillHere()) { await worker.terminate(); return; }
-      const canvas = document.createElement('canvas');
-      const scale = Math.min(1, 1500 / Math.max(video.videoWidth, video.videoHeight));
-      canvas.width = Math.round(video.videoWidth * scale);
-      canvas.height = Math.round(video.videoHeight * scale);
-      const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
-      const samples = [];
-      for (let index = 0; index < frames && stillHere(); index++) {
-        videoStatus('Reading frame ' + (index + 1) + ' of ' + frames + '…');
-        const seeked = videoEvent(video, 'seeked');
-        video.currentTime = video.duration * (index + 0.5) / frames;
-        await seeked;
-        if (!stillHere()) return;
-        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+      const reader = await ocr.createWorker('eng');
+      if (!stillHere()) { await reader.terminate(); return; }
+      worker = reader;
+      const read = async () => {
         const result = await worker.recognize(canvas);
         samples.push(bottleText(result.data.text));
+      };
+      if (video) {
+        const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
+        for (let index = 0; index < frames && stillHere(); index++) {
+          videoStatus('Reading video frame ' + (index + 1) + ' of ' + frames + '…');
+          const seeked = videoEvent(video, 'seeked');
+          video.currentTime = video.duration * (index + 0.5) / frames;
+          await seeked;
+          if (!stillHere()) return;
+          drawScanFrame(canvas, video, video.videoWidth, video.videoHeight);
+          await read();
+        }
+      } else {
+        for (const [index, file] of files.entries()) {
+          if (!stillHere()) return;
+          videoStatus('Reading photo ' + (index + 1) + ' of ' + files.length + '…');
+          const url = URL.createObjectURL(file);
+          const image = new Image();
+          try {
+            image.src = url;
+            await image.decode();
+            if (!stillHere()) return;
+            drawScanFrame(canvas, image, image.naturalWidth, image.naturalHeight);
+          } catch {
+            unreadable++;
+            continue;
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+          await read();
+        }
       }
       if (!stillHere()) return;
       const matches = matchBottleLabels(samples, labels).filter(label => !own(data().inventory, key(label)));
-      $('video-bottles').value = matches.slice(0, 40).join('\n');
+      const draft = $('video-bottles').value.split(/\r?\n/).map(label => label.trim()).filter(Boolean);
+      const combined = [...new Map([...matches, ...draft].map(label => [key(label), label])).values()];
+      const next = combined.join('\n');
+      const full = combined.length > 40 || next.length > 4840;
+      if (!full) $('video-bottles').value = next;
       $('video-review').hidden = false;
-      videoStatus(matches.length ? 'Check the proposed additions and edit the list before submitting.'
-        : 'No new labels matched. You can enter missed bottles below.');
+      const result = full ? 'Submit or shorten your current list before scanning more bottles.'
+        : matches.length ? 'Review the proposed additions before submitting.'
+        : 'No new labels matched. You can enter missed bottles below.';
+      videoStatus((unreadable ? unreadable + ' photo(s) could not be read. Try JPEG or PNG. ' : '') + result);
     })()]);
   } catch (error) {
-    if (currentVideoContext() === context) {
+    if (stillHere()) {
       videoStatus(error.message);
-      $('video-bottles').value = '';
       $('video-review').hidden = false;
     }
   } finally {
     clearTimeout(timer);
+    mediaScan = null;
     if (worker) void worker.terminate().catch(() => {});
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(source);
-    if (currentVideoContext() === context) $('bar-video').value = '';
-    videoScan = false;
-    $('scan-video').disabled = false;
+    if (video) {
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(videoUrl);
+    }
+    $('submit-bottles').disabled = false;
+    renderVideoInventory();
   }
-};
+}
+
+for (const control of scanButtons) {
+  const input = $(control.dataset.inventoryFile);
+  control.onclick = () => input.click();
+  input.onchange = () => {
+    const files = [...input.files];
+    input.value = '';
+    void scanInventory(files, input.id === 'bar-video');
+  };
+}
 
 $('video-review').onsubmit = async event => {
   event.preventDefault();
@@ -805,7 +865,8 @@ $('video-review').onsubmit = async event => {
     if (currentVideoContext() !== context) return;
     $('video-review').hidden = true;
     $('video-bottles').value = '';
-    videoStatus(editable() ? 'Bottles added to this bar.' : 'Suggestion sent to the bar’s editors.');
+    videoStatus(!session ? 'Bottles added to this device’s inventory.'
+      : editable() ? 'Bottles added to this bar.' : 'Suggestion sent to the bar’s editors.');
   } catch (error) {
     if (currentVideoContext() === context) videoStatus(error.message);
   } finally {
@@ -816,7 +877,7 @@ $('video-review').onsubmit = async event => {
 $('load-suggestions').onclick = async () => {
   const context = currentVideoContext();
   const bar = active()?.id;
-  if (!context) return;
+  if (!bar) return;
   const list = $('video-suggestions');
   list.textContent = 'Loading suggestions…';
   try {
