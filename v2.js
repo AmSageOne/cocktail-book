@@ -47,20 +47,18 @@ const methods = {
 };
 
 $('bar-tools').innerHTML = `
-<p id="notice" role="status"></p>
-<details id="account"><summary>Account, bars & sharing</summary>
-  <p>Sign in to view and edit the shared bars in San Francisco, Tahoe, Sun Valley, and DC.</p>
-  <form id="auth">
-    <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
-    <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
-    <button value="signin">Sign in</button><button value="signup">Create account</button>
+<div id="cloud" hidden>
+  <form id="choose">
+    <label for="bars">Active bar</label>
+    <select id="bars"></select>
+    <button type="button" id="sync">Sync now</button>
   </form>
-  <div id="cloud" hidden>
-    <form id="choose"><select id="bars" aria-label="Bar"></select><button type="button" id="sync">Sync now</button></form>
+  <div id="cloud-status"></div>
+  <details id="account"><summary>Account, bars & sharing</summary>
     <button id="import-local">Copy this device’s inventory, favorites and ratings to bar</button>
     <button id="signout">Sign out</button>
-  </div>
-</details>
+  </details>
+</div>
 <section id="video-inventory" aria-labelledby="inventory-scan-heading">
   <h2 id="inventory-scan-heading">Update inventory from photos or video</h2>
   <p>Take a photo, choose up to 6 photos, or choose a video up to 60 seconds. Keep labels close and well lit.</p>
@@ -115,8 +113,23 @@ $('bar-tools').innerHTML = `
   <button id="export">Download backup</button>
   <form id="restore"><input type="file" name="backup" accept=".json,application/json" aria-label="Backup file" required><button>Restore backup</button></form>
 </details>`;
+$('q').insertAdjacentHTML('beforebegin', `
+<details id="signin-panel">
+  <summary><strong>Sign in to your shared bars</strong></summary>
+  <form id="auth">
+    <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
+    <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
+    <button value="signin">Sign in</button><button value="signup">Create account</button>
+  </form>
+</details>
+<p id="notice" role="status" hidden></p>
+`);
 for (const method of Object.keys(methods)) $('method').add(new Option(method, method));
-const notice = message => { $('notice').textContent = message; };
+const notice = message => {
+  const status = $('notice');
+  if (status.textContent !== message) status.textContent = message;
+  status.hidden = !message;
+};
 const active = () => cloud?.bars.find(bar => bar.id === cloud.active);
 const data = () => session ? cloud.data[cloud.active] ?? empty() : guest;
 const editable = () => !session || ['owner', 'editor'].includes(active()?.role);
@@ -300,10 +313,14 @@ function renderCards(one) {
   }
 }
 function render() {
-  $('auth').hidden = Boolean(session);
+  $('signin-panel').hidden = Boolean(session);
+  const status = $('notice');
+  if (session && status.parentElement !== $('cloud-status')) $('cloud-status').append(status);
+  if (!session && status.parentElement === $('cloud-status')) $('signin-panel').after(status);
   $('cloud').hidden = !session;
   $('bars').replaceChildren(...(cloud?.bars ?? []).map(bar => new Option(bar.name, bar.id)));
   if (cloud) $('bars').value = cloud.active;
+  $('bars').disabled = !cloud?.bars.length;
   $('import-local').disabled = !active() || !editable();
   for (const id of ['ingredient', 'recipe', 'substitution', 'restore']) {
     for (const field of $(id).elements) field.disabled = !editable();
@@ -1053,11 +1070,14 @@ $('load-suggestions').onclick = async () => {
 };
 
 render();
-if (session) void sync();
+if (session) {
+  notice('Connecting to your shared bars…');
+  void sync();
+}
 const redirect = new URLSearchParams(location.hash.slice(1));
 if (redirect.has('access_token') || redirect.has('error')) {
   history.replaceState(null, '', location.pathname + location.search);
-  $('account').open = true;
+  $('signin-panel').open = true;
   notice(redirect.has('error') ? 'Account confirmation failed. Check your email link.'
     : 'Account confirmed. Sign in with your email and password.');
 }
