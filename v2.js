@@ -1,5 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const barLocations = ['San Francisco', 'Tahoe', 'Sun Valley', 'DC'];
 const kinds = ['inventory', 'recipe', 'substitution', 'favorite', 'rating', 'vintage'];
 function load(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
@@ -48,6 +49,7 @@ const methods = {
 $('bar-tools').innerHTML = `
 <p id="notice" role="status"></p>
 <details id="account"><summary>Account, bars & sharing</summary>
+  <p>San Francisco · Tahoe · Sun Valley · DC</p>
   <form id="auth">
     <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
     <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
@@ -56,7 +58,7 @@ $('bar-tools').innerHTML = `
   <div id="cloud" hidden>
     <p>My sharing ID<br><code id="account-id"></code></p>
     <form id="choose"><select id="bars" aria-label="Bar"></select><button type="button" id="sync">Sync now</button></form>
-    <form id="create"><input name="bar" maxlength="80" placeholder="New bar name" aria-label="New bar name" required><button>Create bar</button></form>
+    <form id="create"><select name="bar" aria-label="New bar location" required></select><button>Create bar</button></form>
     <button id="import-local">Copy this device’s inventory, favorites and ratings to bar</button>
     <form id="share">
       <input name="member" placeholder="Member’s sharing ID" aria-label="Member’s sharing ID" required>
@@ -311,6 +313,15 @@ function render() {
   $('account-id').textContent = session?.user.id ?? '';
   $('bars').replaceChildren(...(cloud?.bars ?? []).map(bar => new Option(bar.name + ' · ' + bar.role, bar.id)));
   if (cloud) $('bars').value = cloud.active;
+  const create = $('create');
+  const location = create.elements.namedItem('bar');
+  const ownedLocations = new Set((cloud?.bars ?? []).filter(bar => bar.role === 'owner').map(bar => bar.name));
+  const available = barLocations.filter(name => !ownedLocations.has(name));
+  const selectedLocation = location.value;
+  location.replaceChildren(new Option('Choose a bar location', ''),
+    ...available.map(name => new Option(name, name)));
+  if (available.includes(selectedLocation)) location.value = selectedLocation;
+  create.hidden = !available.length;
   $('share').hidden = !isOwner();
   $('import-local').disabled = !active() || !editable();
   for (const id of ['ingredient', 'recipe', 'substitution', 'restore']) {
@@ -433,6 +444,7 @@ async function sync() {
     const before = JSON.stringify([cloud.bars, cloud.active, data()]);
     const user = session.user.id;
     const bars = await allRows('tahoe_bars?select=id,name,owner_id&order=id');
+    bars.sort((a, b) => barLocations.indexOf(a.name) - barLocations.indexOf(b.name));
     const memberships = await allRows('tahoe_members?select=bar_id,role,user_id&order=bar_id,user_id');
     cloud.bars = bars.map(bar => ({
       ...bar,
@@ -544,7 +556,7 @@ $('create').onsubmit = event => {
   if (busy) { notice('Wait for the current sync to finish.'); return; }
   const form = event.target;
   const name = values(form).get('bar').trim();
-  if (!name) return;
+  if (!barLocations.includes(name)) { notice('Choose a bar location.'); return; }
   run(async () => {
     const id = crypto.randomUUID();
     const first = cloud.bars.length === 0;
