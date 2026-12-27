@@ -59,8 +59,8 @@ $('bar-tools').innerHTML = `
     <button id="signout">Sign out</button>
   </details>
 </div>
-<section id="video-inventory" aria-labelledby="inventory-scan-heading">
-  <h2 id="inventory-scan-heading">Update inventory from photos or video</h2>
+<details id="video-inventory">
+  <summary>Add bottles from photos or video</summary>
   <p>Take a photo, choose up to 6 photos, or choose a video up to 60 seconds. Keep labels close and well lit.</p>
   <div id="inventory-scan-actions" class="controls">
     <button type="button" data-inventory-file="take-bar-photo">Take photo</button>
@@ -80,8 +80,8 @@ $('bar-tools').innerHTML = `
   </form>
   <button type="button" id="load-suggestions" hidden>Refresh pending suggestions</button>
   <div id="video-suggestions"></div>
-</section>
-<details><summary>Bar inventory</summary>
+</details>
+<details open><summary>Bar inventory</summary>
   <p>Check ingredients you have. Uncheck a bottle to remove it from the current inventory.</p>
   <form id="ingredient"><input name="item" maxlength="120" aria-label="Ingredient name" placeholder="Ingredient, e.g. Lillet Blanc" required><button>Add ingredient</button></form>
   <p>Mark a stocked amaro, vermouth, bitters, or other modifier as vintage to find drinks that can use it.</p>
@@ -113,9 +113,9 @@ $('bar-tools').innerHTML = `
   <button id="export">Download backup</button>
   <form id="restore"><input type="file" name="backup" accept=".json,application/json" aria-label="Backup file" required><button>Restore backup</button></form>
 </details>`;
-$('q').insertAdjacentHTML('beforebegin', `
+$('account-area').insertAdjacentHTML('afterbegin', `
 <details id="signin-panel">
-  <summary><strong>Sign in to your shared bars</strong></summary>
+  <summary>Sign in to sync and use shared bars</summary>
   <form id="auth">
     <input name="email" type="email" aria-label="Email" placeholder="Email" autocomplete="email" required>
     <input name="password" type="password" aria-label="Password" placeholder="Password" autocomplete="current-password" minlength="6" required>
@@ -124,6 +124,33 @@ $('q').insertAdjacentHTML('beforebegin', `
 </details>
 <p id="notice" role="status" hidden></p>
 `);
+$('account-area').append($('account'));
+$('bar-context').append($('cloud'));
+
+function accountPanel() { return $(session ? 'account' : 'signin-panel'); }
+function setAccountOpen(open) {
+  accountPanel().open = open;
+  $('account-toggle').setAttribute('aria-expanded', String(open));
+}
+$('account-toggle').onclick = () => setAccountOpen(!accountPanel().open);
+for (const id of ['account', 'signin-panel']) {
+  $(id).ontoggle = () => {
+    if ($(id) === accountPanel()) {
+      $('account-toggle').setAttribute('aria-expanded', String($(id).open));
+    }
+  };
+}
+function showBar(open) {
+  $('bar-tools').hidden = !open;
+  $('cocktails-view').hidden = open;
+  for (const [id, selected] of [['show-cocktails', !open], ['show-bar', open]]) {
+    $(id).classList.toggle('active', selected);
+    $(id).setAttribute('aria-pressed', String(selected));
+  }
+}
+$('show-bar').onclick = () => showBar(true);
+$('show-cocktails').onclick = () => showBar(false);
+
 for (const method of Object.keys(methods)) $('method').add(new Option(method, method));
 const notice = message => {
   const status = $('notice');
@@ -314,6 +341,12 @@ function renderCards(one) {
 }
 function render() {
   $('signin-panel').hidden = Boolean(session);
+  $('account').hidden = !session;
+  $('account-label').textContent = session ? 'Account' : 'Sign in';
+  $('account-toggle').setAttribute('aria-controls', accountPanel().id);
+  $('account-toggle').setAttribute('aria-expanded', String(accountPanel().open));
+  $('account-toggle').hidden = false;
+  $('app-nav').hidden = false;
   const status = $('notice');
   if (session && status.parentElement !== $('cloud-status')) $('cloud-status').append(status);
   if (!session && status.parentElement === $('cloud-status')) $('signin-panel').after(status);
@@ -488,10 +521,12 @@ function run(action) {
 }
 function values(form) { return new FormData(form); }
 async function enter(account) {
+  setAccountOpen(false);
   session = account;
   cloud = load('tahoe-cloud-' + session.user.id, { bars: [], data: {}, pending: {}, active: '' });
   save('tahoe-session-v2', session);
   render();
+  $('account-toggle').focus();
   await sync();
 }
 function leave() {
@@ -527,7 +562,9 @@ $('signout').onclick = () => run(async () => {
   }
   try { await api('/auth/v1/logout?scope=local', { method: 'POST', token: await token() }); }
   catch (error) { if (![400, 401, 403].includes(error.status)) throw error; }
+  setAccountOpen(false);
   leave();
+  $('account-toggle').focus();
   notice('Signed out. This device’s original inventory and favorites are available.');
 });
 $('bars').onchange = () => {
@@ -580,6 +617,7 @@ function editRecipe(id, recipe) {
   fields.garnish.value = garnish;
   $('save-recipe').textContent = 'Save cocktail';
   $('cancel-recipe').hidden = false;
+  showBar(true);
   $('recipe-panel').open = true;
   fields.title.focus();
 }
@@ -635,11 +673,14 @@ const vintageFilter = button('Vintage Only', () => {
 });
 vintageFilter.setAttribute('aria-pressed', 'false');
 vintageFilter.title = 'Show cocktails that use a stocked vintage modifier';
-$('random').before(vintageFilter);
+$('extra-filters').append(vintageFilter);
 for (const id of ['all', 'ready', 'fav']) {
   $(id).onclick = () => {
     mode = id;
-    for (const tab of ['all', 'ready', 'fav']) $(tab).classList.toggle('active', tab === id);
+    for (const tab of ['all', 'ready', 'fav']) {
+      $(tab).classList.toggle('active', tab === id);
+      $(tab).setAttribute('aria-pressed', String(tab === id));
+    }
     renderCards();
   };
 }
@@ -1077,7 +1118,7 @@ if (session) {
 const redirect = new URLSearchParams(location.hash.slice(1));
 if (redirect.has('access_token') || redirect.has('error')) {
   history.replaceState(null, '', location.pathname + location.search);
-  $('signin-panel').open = true;
+  setAccountOpen(true);
   notice(redirect.has('error') ? 'Account confirmation failed. Check your email link.'
     : 'Account confirmed. Sign in with your email and password.');
 }
