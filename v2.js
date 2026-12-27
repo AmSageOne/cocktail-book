@@ -77,6 +77,7 @@ $('bar-tools').innerHTML = `
   <form id="video-review" hidden>
     <label for="video-bottles">Review bottle names, one per line</label>
     <textarea id="video-bottles" rows="5" maxlength="4840"></textarea>
+    <div id="scan-vintage"></div>
     <button id="submit-bottles">Submit bottles</button>
   </form>
   <button type="button" id="load-suggestions" hidden>Refresh pending suggestions</button>
@@ -637,6 +638,39 @@ setInterval(() => { if (!document.hidden) void sync(); }, 15000);
 
 let videoContext = null;
 let mediaScan;
+const scanVintage = new Map();
+const scanVintageEvidence = new Map();
+function scanBottleNames() {
+  return [...new Map($('video-bottles').value.split(/\r?\n/).map(label => label.trim().normalize('NFC'))
+    .filter(Boolean).map(label => [key(label), label])).values()];
+}
+function renderScanVintage() {
+  const list = $('scan-vintage');
+  list.replaceChildren();
+  if (!editable()) return;
+  for (const label of scanBottleNames().slice(0, 40)) {
+    const id = key(label);
+    const evidence = scanVintageEvidence.get(id);
+    const row = make('div');
+    const field = make('label');
+    const check = make('input');
+    check.type = 'checkbox';
+    check.checked = scanVintage.get(id) ?? Boolean(evidence || vintageStocked(id));
+    check.onchange = () => scanVintage.set(id, check.checked);
+    field.append(check, document.createTextNode(' Mark ' + label + ' vintage'));
+    row.append(field);
+    if (evidence) row.append(make('small', ' · Label reads ' + evidence));
+    list.append(row);
+  }
+}
+$('video-bottles').oninput = renderScanVintage;
+function clearScanReview() {
+  $('video-bottles').value = '';
+  $('video-review').hidden = true;
+  scanVintage.clear();
+  scanVintageEvidence.clear();
+  $('scan-vintage').replaceChildren();
+}
 const scanButtons = [...$('inventory-scan-actions').querySelectorAll('button')];
 const videoStatus = message => { $('video-status').textContent = message; };
 const currentVideoContext = () => session ? active() && session.user.id + ':' + active().id : 'guest';
@@ -648,8 +682,7 @@ function renderVideoInventory() {
   if (videoContext === context) return;
   videoContext = context;
   if (mediaScan) mediaScan.cancelled = true;
-  $('video-bottles').value = '';
-  $('video-review').hidden = true;
+  clearScanReview();
   $('video-suggestions').replaceChildren();
   videoStatus(context ? '' : 'Select a bar to scan your bottles.');
 }
@@ -700,6 +733,16 @@ function matchBottleLabels(samples, labels) {
   return [...new Map([...aliases]
     .filter(([name]) => name.length >= 3 && samples.some(sample => sample.includes(bottleText(name))))
     .map(([, label]) => [key(label), label])).values()].sort((a, b) => a.localeCompare(b));
+}
+
+function vintageLabelEvidence(sample, year = new Date().getFullYear()) {
+  const normalized = bottleText(sample);
+  const vintage = normalized.match(/\b(?:vintage|millesime|vendange|harvest)\s+((?:18|19|20)\d{2})\b|\b((?:18|19|20)\d{2})\s+(?:vintage|millesime|vendange|harvest)\b/);
+  const vintageYear = Number(vintage?.[1] ?? vintage?.[2]);
+  if (vintageYear && vintageYear <= year) return '“' + vintage[0] + '”';
+  const bottled = normalized.match(/\b(?:bottled|distilled)\s+(?:in\s+)?((?:18|19|20)\d{2})\b/);
+  if (bottled && Number(bottled[1]) <= year - 20) return '“' + bottled[0] + '”';
+  return '';
 }
 
 function drawScanFrame(canvas, source, width, height) {
@@ -761,7 +804,7 @@ async function scanInventory(files, isVideo) {
       worker = reader;
       const read = async () => {
         const result = await worker.recognize(canvas);
-        samples.push(bottleText(result.data.text));
+        samples.push(result.data.text);
       };
       if (video) {
         const frames = Math.min(8, Math.max(2, Math.ceil(video.duration / 2)));
@@ -795,15 +838,26 @@ async function scanInventory(files, isVideo) {
         }
       }
       if (!stillHere()) return;
-      const matches = matchBottleLabels(samples, labels).filter(label => !own(data().inventory, key(label)));
-      const draft = $('video-bottles').value.split(/\r?\n/).map(label => label.trim()).filter(Boolean);
-      const combined = [...new Map([...matches, ...draft].map(label => [key(label), label])).values()];
+      const evidence = new Map();
+      for (const sample of samples) {
+        const cue = vintageLabelEvidence(sample);
+        if (!cue) continue;
+        const names = matchBottleLabels([bottleText(sample)], labels);
+        if (names.length === 1) evidence.set(key(names[0]), cue);
+      }
+      const matches = matchBottleLabels(samples.map(bottleText), labels)
+        .filter(label => evidence.has(key(label)) || !own(data().inventory, key(label)));
+      const combined = [...new Map([...matches, ...scanBottleNames()].map(label => [key(label), label])).values()];
       const next = combined.join('\n');
       const full = combined.length > 40 || next.length > 4840;
-      if (!full) $('video-bottles').value = next;
+      if (!full) {
+        $('video-bottles').value = next;
+        for (const [id, cue] of evidence) scanVintageEvidence.set(id, cue);
+        renderScanVintage();
+      }
       $('video-review').hidden = false;
       const result = full ? 'Submit or shorten your current list before scanning more bottles.'
-        : matches.length ? 'Review the proposed additions before submitting.'
+        : matches.length ? 'Review the bottle names and vintage checkboxes before submitting.'
         : 'No new labels matched. You can enter missed bottles below.';
       videoStatus((unreadable ? unreadable + ' photo(s) could not be read. Try JPEG or PNG. ' : '') + result);
     })()]);
@@ -840,23 +894,31 @@ $('video-review').onsubmit = async event => {
   event.preventDefault();
   const context = currentVideoContext();
   const selectedBar = active()?.id;
-  const items = [...new Map($('video-bottles').value.split(/\r?\n/).map(label => label.trim().normalize('NFC'))
-    .filter(Boolean).map(label => [key(label), label])).values()].filter(label => !own(data().inventory, key(label)));
-  if (!context || !items.length || items.length > 40 || items.some(label => label.length > 120)) {
-    videoStatus('Enter 1–40 new bottle names, up to 120 characters each.'); return;
+  const bottles = scanBottleNames();
+  if (!context || !bottles.length || bottles.length > 40 || bottles.some(label => label.length > 120)) {
+    videoStatus('Enter 1–40 bottle names, up to 120 characters each.'); return;
   }
+  const items = bottles.filter(label => !own(data().inventory, key(label)));
   $('submit-bottles').disabled = true;
   try {
     if (editable()) {
-      mutate(items.map(value => ({ kind: 'inventory', item: key(value), value })));
+      const changes = items.map(value => ({ kind: 'inventory', item: key(value), value }));
+      for (const label of bottles) {
+        const id = key(label);
+        const stored = vintageStocked(id);
+        const value = scanVintage.get(id) ?? Boolean(scanVintageEvidence.get(id) || stored);
+        if (value !== stored) changes.push({ kind: 'vintage', item: id, value });
+      }
+      if (!changes.length) { videoStatus('No inventory changes to save.'); return; }
+      mutate(changes);
     } else {
+      if (!items.length) { videoStatus('Enter at least one new bottle.'); return; }
       await rest('tahoe_inventory_suggestions', { method: 'POST', body: { bar_id: selectedBar, items } });
     }
     if (currentVideoContext() !== context) return;
-    $('video-review').hidden = true;
-    $('video-bottles').value = '';
-    videoStatus(!session ? 'Bottles added to this device’s inventory.'
-      : editable() ? 'Bottles added to this bar.' : 'Suggestion sent to the bar’s editors.');
+    clearScanReview();
+    videoStatus(!session ? 'Inventory updated on this device.'
+      : editable() ? 'Bar inventory updated.' : 'Suggestion sent to the bar’s editors.');
   } catch (error) {
     if (currentVideoContext() === context) videoStatus(error.message);
   } finally {
