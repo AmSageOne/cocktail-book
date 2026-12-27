@@ -1,6 +1,6 @@
-const CACHE = 'tahoe-cocktails-v2.14';
+const CACHE = 'tahoe-cocktails-v2.15';
 const FILES = ['./index.html', './manifest.json', './icon-180.png', './icon-192.png',
-  './icon-512.png', './recipes.js', './config.js', './v2.js?v=2.14', './v2.css?v=2.14'];
+  './icon-512.png', './recipes.js', './config.js', './v2.js?v=2.15', './v2.css?v=2.15'];
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(CACHE);
   await cache.addAll(FILES.map(url => new Request(url, { cache: 'reload' })));
